@@ -1,0 +1,26 @@
+{
+  "_source": "собран из живых poll-processing и poll-done 2026-10-30: один вариант готов, второй идёт",
+  "status": 200,
+  "body": {
+    "data": [
+      {
+        "taskUUID": "045a0f69-9422-444d-8c7d-22cd7087e327",
+        "taskType": "imageInference",
+        "status": "success",
+        "imageUUID": "5614a4c5-4b19-4703-a2cc-1d9afaf6da42",
+        "cost": 0.00595,
+        "imageURL": "https://im.runware.ai/image/os/a02d21/ws/3/ii/5614a4c5-4b19-4703-a2cc-1d9afaf6da42.webp"
+      },
+      {
+        "taskUUID": "045a0f69-9422-444d-8c7d-22cd7087e327",
+        "taskType": "imageInference",
+        "status": "processing"
+      },
+      {
+        "taskUUID": "dd702f2a-56ed-4ab6-a77e-67bdda879546",
+        "taskType": "imageInference",
+        "status": "processing"
+      }
+    ]
+  }
+}

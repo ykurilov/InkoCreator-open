@@ -1,0 +1,18 @@
+.credits-section { display: grid; gap: var(--yk-space-5); }
+.credits-section__balance {
+  display: grid; grid-template-columns: 1fr auto; align-items: baseline; gap: var(--yk-space-1) var(--yk-space-3);
+  max-width: 480px; padding: var(--yk-space-3) var(--yk-space-4); border-radius: var(--yk-radius-lg); background: var(--yk-surface-2);
+}
+.credits-section__label { font-size: 14px; font-weight: 600; }
+.credits-section__note { grid-column: 1 / -1; color: var(--yk-muted); font-size: 13px; }
+.credits-section__history { display: grid; gap: var(--yk-space-3); }
+.credits-section__problem { display: flex; flex-wrap: wrap; align-items: center; gap: var(--yk-space-3); font-size: 14px; }
+.credits-section__error { margin: 0; color: var(--yk-danger); font-size: 14px; }
+
+.credit-history { margin: 0; padding: 0; list-style: none; border-radius: var(--yk-radius-lg); background: var(--yk-surface-2); }
+.credit-history__row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: var(--yk-space-1) var(--yk-space-3); padding: var(--yk-space-3) var(--yk-space-4); }
+.credit-history__row + .credit-history__row { border-top: 1px solid var(--yk-surface-3); }
+.credit-history__title { min-width: 0; overflow-wrap: anywhere; font-size: 14px; font-weight: 600; }
+.credit-history__amount { font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.credit-history__amount--plus { color: var(--yk-success, inherit); }
+.credit-history__note { grid-column: 1 / -1; min-width: 0; overflow-wrap: anywhere; color: var(--yk-muted); font-size: 13px; }

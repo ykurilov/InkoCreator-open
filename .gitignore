@@ -1,0 +1,14 @@
+.DS_Store
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+tmp/
+data/
+test-results/
+playwright-report/
+.playwright-mcp/
+.imac-runner-deps
+# Модели выделений: скачиваются scripts/fetch-mask-models.mjs
+server/masks/models/*.onnx

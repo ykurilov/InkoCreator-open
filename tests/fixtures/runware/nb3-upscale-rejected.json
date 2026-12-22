@@ -1,0 +1,15 @@
+{
+  "_source": "live 2026-12-09: google:gemini-nano-banana@3, resolution 8K на исходной 1200×630 (меньше уровня 2K), без списания",
+  "status": 400,
+  "body": {
+    "errors": [
+      {
+        "code": "rejectedRequest",
+        "message": "The model's provider refused the request.",
+        "retryable": false,
+        "taskUUID": "759cf903-54cc-42d1-9a85-25597a6f398a",
+        "taskType": "imageInference"
+      }
+    ]
+  }
+}

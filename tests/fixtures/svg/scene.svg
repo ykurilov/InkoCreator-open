@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="768" viewBox="0 0 1024 768">
+  <defs>
+    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="6" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="haze"><feGaussianBlur stdDeviation="20"/></filter>
+    <mask id="hero-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="768">
+      <ellipse cx="512" cy="430" rx="190" ry="280" fill="#fff"/>
+    </mask>
+    <linearGradient id="sun" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd27a"/><stop offset="1" stop-color="#ff7a59" stop-opacity="0"/></linearGradient>
+    <image id="hero-image" width="1024" height="768" preserveAspectRatio="none" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="/>
+  </defs>
+  <g id="layer-background">
+    <image x="0" y="0" width="1024" height="768" preserveAspectRatio="none" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="/>
+  </g>
+  <g id="layer-character" mask="url(#hero-mask)">
+    <use href="#hero-image"/>
+  </g>
+  <g id="layer-text" font-family="Georgia, serif" fill="#fff" filter="url(#glow)">
+    <text x="512" y="90" text-anchor="middle" font-size="64">Лесная сказка</text>
+    <text x="512" y="720" text-anchor="middle" font-size="28"><tspan>Глава первая</tspan><tspan x="512" dy="34">о храбром ёжике</tspan></text>
+  </g>
+  <g id="layer-decorations" stroke="#ffd27a" stroke-width="3" fill="none">
+    <path d="M60 60 q40 -40 80 0 t80 0"/>
+    <circle cx="940" cy="80" r="30"/>
+  </g>
+  <g id="layer-atmosphere" opacity="0.6" filter="url(#haze)">
+    <rect x="0" y="0" width="1024" height="300" fill="url(#sun)"/>
+  </g>
+</svg>

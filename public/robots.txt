@@ -1,0 +1,18 @@
+# Опубликованные работы (/w/) не индексируются; превью ссылок в мессенджерах и соцсетях разрешены.
+User-agent: *
+Disallow: /w/
+
+User-agent: TelegramBot
+Allow: /w/
+
+User-agent: facebookexternalhit
+Allow: /w/
+
+User-agent: Twitterbot
+Allow: /w/
+
+User-agent: WhatsApp
+Allow: /w/
+
+User-agent: vkShare
+Allow: /w/

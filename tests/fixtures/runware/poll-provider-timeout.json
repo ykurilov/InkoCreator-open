@@ -1,0 +1,16 @@
+{
+  "_source": "docs/models-api/task-polling",
+  "status": 200,
+  "body": {
+    "data": [],
+    "errors": [
+      {
+        "code": "timeoutProvider",
+        "status": "error",
+        "message": "The external provider did not respond within the timeout window. The request was automatically terminated.",
+        "documentation": "https://runware.ai/docs/models-api/errors",
+        "taskUUID": "dd702f2a-56ed-4ab6-a77e-67bdda879546"
+      }
+    ]
+  }
+}

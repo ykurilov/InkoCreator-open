@@ -1,0 +1,15 @@
+{
+  "_source": "по форме docs/models-api/task-polling errors[]",
+  "status": 200,
+  "body": {
+    "errors": [
+      {
+        "code": "contentModerated",
+        "status": "error",
+        "message": "Your request was rejected by the provider's safety system.",
+        "taskType": "imageInference",
+        "taskUUID": "dd702f2a-56ed-4ab6-a77e-67bdda879546"
+      }
+    ]
+  }
+}

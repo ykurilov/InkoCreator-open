@@ -1,0 +1,16 @@
+{
+  "_source": "live 2026-12-10: imageInference с taskUUID уже принятой задачи — отказ без списания",
+  "status": 400,
+  "body": {
+    "data": [],
+    "errors": [
+      {
+        "code": "invalidValue",
+        "message": "Parameter 'taskUUID' is already used by another task.",
+        "parameter": "taskUUID",
+        "taskUUID": "f5595030-baf0-4267-b8fd-bd48d705f659",
+        "taskType": "imageInference"
+      }
+    ]
+  }
+}

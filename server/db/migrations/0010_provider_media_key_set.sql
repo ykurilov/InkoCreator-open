@@ -1,0 +1,3 @@
+ALTER TABLE "provider_media" ADD COLUMN "key_set_id" uuid;--> statement-breakpoint
+ALTER TABLE "provider_media" ADD CONSTRAINT "provider_media_key_set_id_key_sets_id_fk" FOREIGN KEY ("key_set_id") REFERENCES "public"."key_sets"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+CREATE UNIQUE INDEX "provider_media_ref_provider_key_set" ON "provider_media" USING btree ("reference_id","provider","key_set_id") WHERE "provider_media"."key_set_id" IS NOT NULL;

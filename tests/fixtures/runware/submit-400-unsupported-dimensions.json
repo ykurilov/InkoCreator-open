@@ -1,0 +1,20 @@
+{
+  "_source": "live 2026-10-30 (Grok 1000×1000), список размеров сокращён",
+  "status": 400,
+  "body": {
+    "data": [],
+    "errors": [
+      {
+        "code": "unsupportedDimensions",
+        "message": "Unsupported use of width/height parameters. The specified dimensions are not supported for the selected model. Supported values are: '1024x1024', '864x1152', '1152x864', '720x1280', '1280x720', '2048x2048', '1776x2368', '2368x1776', '1584x2816', '2816x1584'.",
+        "parameter": [
+          "width",
+          "height"
+        ],
+        "type": "integer",
+        "documentation": "https://runware.ai/docs/image-inference/api-reference#request-height",
+        "taskUUID": "1f9c8b7a-1234-4abc-8def-1234567890ab"
+      }
+    ]
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "_source": "5xx не в JSON (прокси или балансировщик)",
+  "status": 500,
+  "body": "<html><body>Internal Server Error</body></html>"
+}

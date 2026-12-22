@@ -1,0 +1,48 @@
+# Два режима:
+#   разработка — `docker compose up -d db`: только база, приложение запускается через `pnpm dev`;
+#   свой сервер — `docker compose up -d --build`: база и приложение (см. README.md, раздел «Свой сервер»).
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-inkocreator}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-inkocreator}
+      POSTGRES_DB: ${POSTGRES_DB:-inkocreator}
+    ports:
+      - "127.0.0.1:${DB_PORT:-55433}:5432"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgres://${POSTGRES_USER:-inkocreator}:${POSTGRES_PASSWORD:-inkocreator}@db:5432/${POSTGRES_DB:-inkocreator}
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:?задайте APP_ENCRYPTION_KEY в .env (openssl rand -hex 32)}
+      FILES_URL_SECRET: ${FILES_URL_SECRET:?задайте FILES_URL_SECRET в .env (openssl rand -hex 32)}
+      FILES_DIR: /data/files
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      TRUST_PROXY: ${TRUST_PROXY:-}
+      ERROR_LOG_DIR: /data/logs
+    ports:
+      - "127.0.0.1:${PORT:-3000}:3000"
+    volumes:
+      - app-data:/data
+    # Не меньше SHUTDOWN_DRAIN_MS/1000 + 60 (docs/zero-downtime-contract.md), чтобы Docker не обрывал доделывание работ.
+    stop_grace_period: 660s
+    restart: unless-stopped
+
+volumes:
+  db-data:
+  app-data:

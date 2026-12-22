@@ -1,0 +1,50 @@
+{
+  "_source": "live 2026-10-30: getTaskDetails по известной и неизвестной задаче одним запросом",
+  "status": 207,
+  "body": {
+    "data": [
+      {
+        "taskType": "getTaskDetails",
+        "taskUUID": "dd702f2a-56ed-4ab6-a77e-67bdda879546",
+        "request": [
+          {
+            "taskType": "imageInference",
+            "taskUUID": "dd702f2a-56ed-4ab6-a77e-67bdda879546",
+            "model": "google:nano-banana@2.1",
+            "positivePrompt": "a small green pear on a white table",
+            "width": 1024,
+            "height": 1024,
+            "numberResults": 1,
+            "outputType": "URL",
+            "outputFormat": "WEBP",
+            "outputQuality": 95,
+            "includeCost": true,
+            "deliveryMethod": "async"
+          }
+        ],
+        "response": {
+          "data": [
+            {
+              "taskType": "imageInference",
+              "imageUUID": "a2dd5c97-b99a-4ed0-a517-1ceec97c614a",
+              "taskUUID": "dd702f2a-56ed-4ab6-a77e-67bdda879546",
+              "cost": 0.0336255,
+              "seed": 1364783026,
+              "imageURL": "https://im.runware.ai/image/os/a04d20/ws/3/ii/a2dd5c97-b99a-4ed0-a517-1ceec97c614a.webp"
+            }
+          ]
+        }
+      }
+    ],
+    "errors": [
+      {
+        "code": "taskNotFound",
+        "message": "No task found for the provided 'taskUUID'. The taskUUID may not exist or may belong to a different organization.",
+        "parameter": "taskUUID",
+        "type": "string",
+        "documentation": "https://runware.ai/docs",
+        "taskUUID": "0f9c8b7a-1234-4abc-8def-1234567890ab"
+      }
+    ]
+  }
+}

@@ -1,0 +1,2 @@
+ALTER TABLE "credit_operations" DROP CONSTRAINT "credit_operations_expiring_part";--> statement-breakpoint
+ALTER TABLE "credit_operations" ADD CONSTRAINT "credit_operations_expiring_part" CHECK ("credit_operations"."expiring_amount"::bigint * "credit_operations"."amount"::bigint >= 0 AND abs("credit_operations"."expiring_amount") <= abs("credit_operations"."amount"));

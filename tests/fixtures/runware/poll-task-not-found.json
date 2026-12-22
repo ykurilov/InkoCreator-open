@@ -1,0 +1,16 @@
+{
+  "_source": "по форме docs/models-api/errors: на случай, если Runware начнёт отвечать «нет такой задачи»",
+  "status": 200,
+  "body": {
+    "data": [],
+    "errors": [
+      {
+        "code": "taskNotFound",
+        "status": "error",
+        "message": "No task found with the specified taskUUID.",
+        "taskType": "getResponse",
+        "taskUUID": "0f9c8b7a-1234-4abc-8def-1234567890ab"
+      }
+    ]
+  }
+}

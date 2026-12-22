@@ -1,0 +1,26 @@
+{
+  "_source": "по форме docs/models-api/task-polling (errors[] с status=error); код отказа у Runware не задокументирован",
+  "status": 200,
+  "body": {
+    "data": [
+      {
+        "taskUUID": "045a0f69-9422-444d-8c7d-22cd7087e327",
+        "taskType": "imageInference",
+        "status": "success",
+        "imageUUID": "5614a4c5-4b19-4703-a2cc-1d9afaf6da42",
+        "cost": 0.00595,
+        "imageURL": "https://im.runware.ai/image/os/a02d21/ws/3/ii/5614a4c5-4b19-4703-a2cc-1d9afaf6da42.webp"
+      }
+    ],
+    "errors": [
+      {
+        "code": "contentModerated",
+        "status": "error",
+        "message": "Your request was rejected by the provider's safety system. The prompt may contain content that is not allowed.",
+        "documentation": "https://runware.ai/docs/models-api/errors",
+        "taskType": "imageInference",
+        "taskUUID": "045a0f69-9422-444d-8c7d-22cd7087e327"
+      }
+    ]
+  }
+}

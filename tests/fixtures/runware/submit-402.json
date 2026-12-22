@@ -1,0 +1,14 @@
+{
+  "_source": "по форме docs/models-api/errors (HTTP 402); код ошибки предположительный",
+  "status": 402,
+  "body": {
+    "errors": [
+      {
+        "code": "insufficientCredits",
+        "message": "Insufficient credits. Please top up your account at https://my.runware.ai/wallet",
+        "taskType": "imageInference",
+        "taskUUID": "2a2c1f3e-6d1b-4f3a-9d5e-0b6c7a8e9f10"
+      }
+    ]
+  }
+}

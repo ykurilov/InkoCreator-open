@@ -1,0 +1,18 @@
+{
+  "_source": "docs/models-api/rate-limits «Overload rejections»",
+  "status": 429,
+  "headers": {
+    "Retry-After": "7"
+  },
+  "body": {
+    "errors": [
+      {
+        "code": "serviceOverloaded",
+        "message": "The service is temporarily unavailable due to high demand. Please retry your request in a few moments.",
+        "taskType": "imageInference",
+        "retryAfter": 7,
+        "taskUUID": "3b3d2a4f-7e2c-4a4b-8e6f-1c7d8b9a0b21"
+      }
+    ]
+  }
+}

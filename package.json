@@ -1,0 +1,62 @@
+{
+  "name": "inkocreator",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.33.2",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "tsx scripts/dev.ts",
+    "build": "vite build",
+    "start": "NODE_ENV=production tsx server/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:unit": "vitest run --project unit",
+    "test:integration": "vitest run --project integration",
+    "test:e2e": "playwright test",
+    "test:e2e:speed": "E2E_SPEED=1 playwright test --project=desktop --grep @speed",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "tsx scripts/migrate.ts",
+    "admin:create": "tsx scripts/admin-create.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "3.1169.0",
+    "@aws-sdk/lib-storage": "3.1169.0",
+    "@hono/node-server": "2.1.5",
+    "@phosphor-icons/react": "2.1.10",
+    "@tanstack/react-query": "5.105.0",
+    "@ykurilov/ds-react": "0.7.0",
+    "@ykurilov/ds-tokens": "0.2.1",
+    "drizzle-orm": "0.45.4",
+    "hono": "4.13.14",
+    "onnxruntime-node": "1.31.1",
+    "pg": "8.23.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "sharp": "0.35.5",
+    "thumbhash": "0.1.1",
+    "tsx": "4.23.15",
+    "undici": "^8.14.1",
+    "uuid": "14.0.3",
+    "wouter": "3.13.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.64.1",
+    "@tailwindcss/vite": "4.3.3",
+    "@types/node": "22.20.5",
+    "@types/pg": "8.23.1",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@types/ws": "8.18.2",
+    "@vitejs/plugin-react": "6.1.2",
+    "drizzle-kit": "0.31.11",
+    "opentype.js": "2.0.0",
+    "tailwindcss": "4.3.3",
+    "typescript": "5.9.3",
+    "vite": "8.3.5",
+    "vitest": "5.0.5",
+    "ws": "8.23.0"
+  }
+}

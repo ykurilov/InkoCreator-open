@@ -1,0 +1,12 @@
+{
+  "_source": "live 2026-10-30",
+  "status": 200,
+  "body": {
+    "data": [
+      {
+        "taskType": "imageInference",
+        "taskUUID": "045a0f69-9422-444d-8c7d-22cd7087e327"
+      }
+    ]
+  }
+}

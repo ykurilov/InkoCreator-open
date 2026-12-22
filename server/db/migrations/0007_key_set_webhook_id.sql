@@ -1,0 +1,1 @@
+ALTER TABLE "key_sets" ADD COLUMN "elevenlabs_webhook_id" text;

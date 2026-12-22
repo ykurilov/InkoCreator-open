@@ -1,0 +1,15 @@
+{
+  "_source": "live 2026-12-09: google:gemini-nano-banana@3, settings.task upscale, resolution 2K, 1200×630 → 2400×1260, синхронный ответ",
+  "status": 200,
+  "body": {
+    "data": [
+      {
+        "taskType": "imageInference",
+        "imageUUID": "7fe99a78-a457-46cb-9f80-7d34b3f62eb8",
+        "taskUUID": "03853cbe-145d-43ab-bc06-f1a7bf65306c",
+        "cost": 0.0504,
+        "imageURL": "https://im.runware.ai/image/os/a06dlim3/ws/4/ii/7fe99a78-a457-46cb-9f80-7d34b3f62eb8.jpg"
+      }
+    ]
+  }
+}

@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "credit_operations_one_debit_per_client_id" ON "credit_operations" USING btree ("client_id") WHERE "credit_operations"."kind" = 'debit';

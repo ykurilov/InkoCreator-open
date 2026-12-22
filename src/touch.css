@@ -1,0 +1,27 @@
+html, body { touch-action: manipulation; overscroll-behavior-y: none; }
+.yk-sheet, .yk-sheet *, .yk-dialog, .yk-dialog *, .picker__pop, .view-menu__pop, .user-menu__pop { overscroll-behavior: contain; }
+
+@media (pointer: coarse) {
+  :is(input, textarea, select):not([type="range"], [type="checkbox"], [type="radio"]), .prompt-bar__input { font-size: 16px !important; }
+  .feed-tabs { gap: var(--yk-space-2); }
+  .feed-panel__tools { row-gap: var(--yk-space-2); }
+  .feed-tabs .yk-tab { min-height: 44px; min-width: 44px; justify-content: center; padding-block: 0; flex: none; }
+  .view-menu__button { height: 44px; min-width: 44px; justify-content: center; }
+  .shell-menu-button, .balance { min-height: 44px; min-width: 44px; height: 44px; }
+  .prompt-bar__params .yk-button, .stepper .yk-button { --yk-button-height: 44px; }
+  .prompt-bar__params button, .stepper button, .view-menu__row, .view-menu__size, .user-menu__row, .user-menu__button, .yk-toast__action { min-height: 44px; }
+  .stepper { height: 44px; }
+  .stepper button, .icon-segmented .yk-segmented__item { min-width: 44px; }
+  .prompt-bar__params .yk-segmented, .upscale__factor .yk-segmented { --yk-segmented-height: 44px; }
+  .mode-switch { --yk-segmented-height: 44px; padding: 0; }
+  .feed-panel__filters, .feed-tools__actions, .prompt-bar__params, .prompt-bar__refs, .ref-strip, .ref-strip__group { gap: var(--yk-space-2); }
+  .upscale__run { --yk-button-height: 48px; }
+  .ref-thumb { overflow: visible; }
+  .ref-thumb > .ref-thumb__img, .ref-thumb__open { border-radius: inherit; overflow: hidden; }
+  .ref-thumb__remove { top: -11px; right: -11px; width: 32px; height: 32px; z-index: 1; padding: 0; background: none; isolation: isolate; opacity: 1; }
+  .ref-thumb__remove::before { content: ""; position: absolute; top: 14px; left: 0; width: 18px; height: 18px; z-index: -1; border-radius: 50%; background: var(--yk-ink); }
+  .ref-thumb__remove svg { transform: translate(-7px, 7px); }
+  .ref-strip, .prompt-bar__refs { padding-top: 12px; margin-top: -10px; }
+  .prompt-bar__refs, .ref-strip__group { gap: 16px; }
+  .prompt-bar__refs { padding-inline-end: 12px; }
+}

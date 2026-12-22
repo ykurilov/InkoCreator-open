@@ -1,0 +1,18 @@
+{
+  "_source": "Живой ответ getResponse на задачу upscale topazlabs:wonder@4 ×2, вход 1024² ссылкой, 2026-11-18 (specs/014-upscale research.md §4). Без изменений, кроме форматирования.",
+  "status": 200,
+  "body": {
+    "data": [
+      {
+        "taskUUID": "f56a5f8b-33b2-4196-b18c-5c666143386b",
+        "taskType": "upscale",
+        "status": "success",
+        "imageUUID": "b1d6d425-fe13-4ba3-a9cc-90e84684ec01",
+        "inputImageUUID": "7c5dc7cd-ed5c-4a93-b58c-ab035cd44b92",
+        "cost": 0.0428,
+        "imageURL": "https://im.runware.ai/image/os/a01d21/ws/4/ii/b1d6d425-fe13-4ba3-a9cc-90e84684ec01.jpg"
+      }
+    ],
+    "errors": []
+  }
+}

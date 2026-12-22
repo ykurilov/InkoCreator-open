@@ -1,0 +1,18 @@
+.ref-photo { display: flex; flex-direction: column; gap: var(--yk-space-3); flex: none; }
+.ref-photo__frame {
+  display: grid; place-items: center; min-height: 160px; border-radius: var(--yk-radius-md); overflow: hidden;
+  background: var(--yk-surface-2) center / contain no-repeat;
+}
+.ref-photo__img { display: block; max-width: 100%; max-height: min(56dvh, 560px); object-fit: contain; }
+.ref-photo__actions { display: grid; grid-template-columns: 1fr auto; gap: var(--yk-space-2); }
+.ref-photo__actions > :only-child { grid-column: 1 / -1; }
+.ref-photo__close { position: absolute; top: 14px; right: 14px; }
+.yk-dialog:has(.ref-photo) { position: relative; width: min(560px, 100%); }
+.yk-sheet:has(.ref-photo) { max-height: 92dvh; overflow: auto; }
+.ref-photo--upscaling .ref-photo__frame { min-height: 96px; }
+.ref-photo--upscaling .ref-photo__img { max-height: min(24dvh, 240px); }
+.ref-photo--upscaling .upscale__run { position: sticky; bottom: 0; z-index: 1; box-shadow: 0 0 0 var(--yk-space-2) var(--yk-surface); }
+@media (max-width: 700px) {
+  .ref-photo__img { max-height: 44dvh; }
+  .ref-photo--upscaling .ref-photo__img { max-height: 22dvh; }
+}

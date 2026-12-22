@@ -1,0 +1,18 @@
+{
+  "_source": "live 2026-10-30 (GPT 2.5 Flare 3840×3840)",
+  "status": 400,
+  "body": {
+    "data": [],
+    "errors": [
+      {
+        "code": "invalidPixels",
+        "message": "Invalid image pixels. Total pixels (width x height) must be between 655360 and 8294400.",
+        "parameter": "width x height",
+        "type": "string",
+        "min": 655360,
+        "max": 8294400,
+        "taskUUID": "9ac9f51e-be45-48cd-a2da-3cc49fb08f17"
+      }
+    ]
+  }
+}

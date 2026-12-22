@@ -1,0 +1,8 @@
+@import "tailwindcss";
+@import "@ykurilov/ds-tokens/tokens.css";
+@import "@ykurilov/ds-react/styles.css";
+@import "./studio.css";
+@import "./touch.css";
+
+/* Tailwind видит классы компонентов «Одуванчика». */
+@source "../node_modules/@ykurilov/ds-react/dist";

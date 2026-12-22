@@ -1,0 +1,13 @@
+{
+  "_source": "live 2026-10-30: Runware отвечает processing на задачу, которой у него нет",
+  "status": 200,
+  "body": {
+    "data": [
+      {
+        "taskUUID": "0f9c8b7a-1234-4abc-8def-1234567890ab",
+        "taskType": "getResponse",
+        "status": "processing"
+      }
+    ]
+  }
+}

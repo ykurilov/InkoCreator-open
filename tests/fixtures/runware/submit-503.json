@@ -1,0 +1,14 @@
+{
+  "_source": "по форме docs/models-api/errors (5xx)",
+  "status": 503,
+  "body": {
+    "errors": [
+      {
+        "code": "serviceUnavailable",
+        "message": "The service is temporarily unavailable. Please try again later.",
+        "taskType": "imageInference",
+        "taskUUID": "4c4e3b5a-8f3d-4b5c-9f7a-2d8e9cab1c32"
+      }
+    ]
+  }
+}
