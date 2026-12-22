@@ -1,3 +1,4 @@
+import { displayCredits, type CreditDisplay } from "@shared/credit-display";
 import type { ChipTone } from "@ykurilov/ds-react";
 import type { AdminUser, CreditOperationDto, UserAccess } from "@shared/api/admin";
 import { PASSWORD_MIN_LENGTH } from "@shared/password-rules";
@@ -40,6 +41,33 @@ export function dateInputValue(iso: string | null): string {
   return formatLocalDateInput(new Date(iso));
 }
 
+export type AccessEnd = { date: string; time: string };
+
+export function accessEndFields(iso: string | null): AccessEnd {
+  if (!iso) return { date: "", time: "23:59" };
+  const d = new Date(iso);
+  return { date: dateInputValue(iso), time: d.toTimeString().slice(0, 5) };
+}
+
+export function accessEndIso({ date, time }: AccessEnd): string | null {
+  if (!date || !time) return null;
+  const d = new Date(`${date}T${time}:00`);
+  // Не переносим молча несуществующее местное время при переходе на летнее время.
+  if (formatLocalDateInput(d) !== date || d.toTimeString().slice(0, 5) !== time) return null;
+  return d.toISOString();
+}
+
+export function accessAfterHours(hours: number, now = new Date()): AccessEnd {
+  const end = Math.ceil(now.getTime() / 60_000) * 60_000 + hours * 3_600_000;
+  return accessEndFields(new Date(end).toISOString());
+}
+
+export function accessZone(iso: string | null): string {
+  const offset = -(iso ? new Date(iso) : new Date()).getTimezoneOffset();
+  const minutes = Math.abs(offset);
+  return `UTC${offset < 0 ? "−" : "+"}${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+}
+
 export type DatePreset = "+7d" | "+30d" | "eom";
 
 export function datePresetValue(preset: DatePreset, now: Date = new Date()): string {
@@ -58,12 +86,14 @@ export function buildInviteText({
   email,
   password,
   credits,
+  display,
   accessUntil,
 }: {
   origin: string;
   email: string;
   password: string;
   credits?: number | null;
+  display?: CreditDisplay;
   accessUntil?: string | null;
 }): string {
   const cleanOrigin = origin.trim().replace(/\/+$/, "");
@@ -73,11 +103,11 @@ export function buildInviteText({
     `Пароль: ${password}`,
   ];
   if (typeof credits === "number" && credits > 0) {
-    lines.push(`Кредиты: ${formatCredits(credits)}`);
+    lines.push(display?.creditCurrency ? `Баланс: ${displayCredits(credits, display)}` : `Кредиты: ${displayCredits(credits, display)}`);
   }
   if (accessUntil) {
     const iso = /^\d{4}-\d{2}-\d{2}$/.test(accessUntil) ? endOfDay(accessUntil) : accessUntil;
-    lines.push(`Доступ до: ${formatDay(iso)}`);
+    lines.push(`Доступ до: ${formatDate(iso)} (${accessZone(iso)})`);
   }
   return lines.join("\n");
 }

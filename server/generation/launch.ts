@@ -135,6 +135,10 @@ function modelPromptOf(modelId: string, prompt: string, inputs: PromptInputs): s
 
 async function prepareImage(deps: AppDeps, userId: string, input: ImageDraft, expectedPrice?: number): Promise<LaunchPlan> {
   const client = await launchAccessFor(deps, userId), { models, priceTable } = providerCatalog(client.access);
+  // Старые вкладки и повторы генераций Flare ещё присылают «Авто». MCP принимает только явные пропорции.
+  if (input.modelId === "gpt-image-2.6-flare" && input.aspect === "auto" && input.resolution === "1K") {
+    input = { ...input, aspect: "1:1" };
+  }
   const uniqueRefIds = [...new Set(input.referenceIds)];
   const issues = validateParams({ modelId: input.modelId, quality: input.quality, background: input.background, resolution: input.resolution, aspect: input.aspect, count: input.count, referenceCount: uniqueRefIds.length }, models);
   if (issues.length) throw invalid(issues.map((i) => (i.path === "referenceCount" ? { ...i, path: "referenceIds" } : i)));
@@ -286,7 +290,6 @@ export async function commitLaunch(deps: AppDeps, userId: string, prepared: Laun
           keySetId: users.keySetId,
           access: users.access,
           accessUntil: users.accessUntil,
-          priceMarkup: users.priceMarkup,
         })
         .from(users)
         .where(eq(users.id, userId))
@@ -333,14 +336,13 @@ export async function commitLaunch(deps: AppDeps, userId: string, prepared: Laun
       if (freshProvider !== provider) {
         throw new HttpError(409, "conflict", "Набор ключей обновился — повторите запуск");
       }
-      const actualMarkup = user.priceMarkup ?? settings.priceMarkup;
       const preparedVersion = prepared.client.access.elevenlabs?.prices.version ?? ELEVENLABS_PRICES.version;
       const freshVersion = freshAccess.elevenlabs?.prices.version ?? ELEVENLABS_PRICES.version;
       const elevenlabsPricingChanged = freshVersion !== preparedVersion;
-      if (actualMarkup !== prepared.client.markup || elevenlabsPricingChanged) {
+      if (elevenlabsPricingChanged) {
         let recalculated: { priceTotal: number; priceVersion: string } | undefined;
         try {
-          recalculated = prepared.priceAtSettings?.(actualMarkup, freshAccess);
+          recalculated = prepared.priceAtSettings?.(1, freshAccess);
         } catch (error) {
           if (error instanceof HttpError) throw error;
           throw new HttpError(503, "unavailable", "Эта настройка сейчас недоступна. Выберите другую");
@@ -350,7 +352,7 @@ export async function commitLaunch(deps: AppDeps, userId: string, prepared: Laun
         if (!Number.isSafeInteger(nextTotal) || nextTotal < 1 || nextTotal > MAX_CREDITS_INT) {
           throw new HttpError(503, "unavailable", "Эта настройка сейчас недоступна. Выберите другую");
         }
-        if (actualMarkup !== prepared.client.markup || nextTotal !== priceTotal || nextVersion !== prepared.priceVersion) {
+        if (nextTotal !== priceTotal || nextVersion !== prepared.priceVersion) {
           throw priceChanged(nextTotal, nextVersion);
         }
       }

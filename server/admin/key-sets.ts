@@ -148,9 +148,8 @@ async function mcpStatusResponse(deps: AppDeps, statusRes: AntidebotMcpStatusRes
   };
 }
 
-const pricingOf = async (deps: AppDeps): Promise<AdminPricing> => {
-  const s = await loadServiceSettings(deps.db);
-  return { priceMarkup: s.priceMarkup };
+const pricingOf = async (_deps: AppDeps): Promise<AdminPricing> => {
+  return { priceMarkup: 1 };
 };
 const elevenLabsPricingOf = async (deps: AppDeps): Promise<ElevenLabsPricingResponse> => {
   const s = await loadServiceSettings(deps.db);

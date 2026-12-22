@@ -1,12 +1,13 @@
 import { createContext, useContext, useRef, useState, type ReactNode } from "react";
 import { GearSixIcon, ListIcon, ShieldCheckIcon, SidebarSimpleIcon, SquaresFourIcon, type Icon as PhosphorIcon } from "@phosphor-icons/react";
 import { Icon } from "@ykurilov/ds-react";
-import { useQueryClient } from "@tanstack/react-query";
+import { fetchBootstrap, queryKeys } from "@/lib/bootstrap";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation } from "wouter";
 import { useKeyboardInset } from "@/features/feed/useKeyboardInset";
 import { useIntentHandlers } from "@/lib/useIntent";
 import { AppMark } from "./AppMark";
-import { BalanceChip, MenuBalance } from "./BalanceChip";
+import { BalanceChip, CreditScale, MenuBalance } from "./BalanceChip";
 import { preloadSection } from "./section-pages";
 import { useSessionUser } from "./session";
 import { readStored, writeStored } from "./storage";
@@ -35,6 +36,12 @@ export function Shell({ children }: { children: ReactNode }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const shellRef = useRef<HTMLDivElement>(null);
   useKeyboardInset(shellRef);
+  const { data: scale } = useQuery({
+    queryKey: queryKeys.catalog,
+    queryFn: async () => (await fetchBootstrap()).catalog,
+    staleTime: Infinity,
+    select: ({ creditScale, creditCurrency }) => ({ creditScale, creditCurrency }),
+  });
   const navItems = user.role === "admin" ? [...NAV, ADMIN_NAV_ITEM] : NAV;
 
   const toggleRail = () => {
@@ -47,26 +54,28 @@ export function Shell({ children }: { children: ReactNode }) {
   const classes = ["app", railOpen && "app--rail-open", menuOpen && "app--menu-open"].filter(Boolean).join(" ");
 
   return (
-    <ShellContext.Provider value={{ openMenu: () => setMenuOpen(true) }}>
-      <div ref={shellRef} className={classes} data-testid="app-shell">
-        <TipLayer />
-        <nav className="rail" aria-label="Разделы" data-testid="rail" data-expanded={expanded ? "true" : "false"}>
-          <div className="rail__top">
-            <div className="logo"><AppMark size={26} /><span className="logo__name">InkoCreator</span></div>
-            <button type="button" className="rail__toggle" onClick={toggleRail} aria-expanded={expanded} {...tip(expanded ? "Свернуть меню" : "Развернуть меню")}>
-              <Icon icon={SidebarSimpleIcon} size={20} />
-            </button>
-          </div>
-          <div className="rail__items">
-            {navItems.map((item) => <RailLink key={item.href} item={item} active={item.matches(location)} expanded={expanded} onNavigate={() => setMenuOpen(false)} />)}
-          </div>
-          <MenuBalance />
-          <UserMenu expanded={expanded} onNavigate={() => setMenuOpen(false)} />
-        </nav>
-        {menuOpen && <div className="shell-backdrop" onClick={() => setMenuOpen(false)} aria-hidden="true" />}
-        <div className="body">{children}</div>
-      </div>
-    </ShellContext.Provider>
+    <CreditScale value={scale ?? {}}>
+      <ShellContext.Provider value={{ openMenu: () => setMenuOpen(true) }}>
+        <div ref={shellRef} className={classes} data-testid="app-shell">
+          <TipLayer />
+          <nav className="rail" aria-label="Разделы" data-testid="rail" data-expanded={expanded ? "true" : "false"}>
+            <div className="rail__top">
+              <div className="logo"><AppMark size={26} /><span className="logo__name">InkoCreator</span></div>
+              <button type="button" className="rail__toggle" onClick={toggleRail} aria-expanded={expanded} {...tip(expanded ? "Свернуть меню" : "Развернуть меню")}>
+                <Icon icon={SidebarSimpleIcon} size={20} />
+              </button>
+            </div>
+            <div className="rail__items">
+              {navItems.map((item) => <RailLink key={item.href} item={item} active={item.matches(location)} expanded={expanded} onNavigate={() => setMenuOpen(false)} />)}
+            </div>
+            <MenuBalance />
+            <UserMenu expanded={expanded} onNavigate={() => setMenuOpen(false)} />
+          </nav>
+          {menuOpen && <div className="shell-backdrop" onClick={() => setMenuOpen(false)} aria-hidden="true" />}
+          <div className="body">{children}</div>
+        </div>
+      </ShellContext.Provider>
+    </CreditScale>
   );
 }
 

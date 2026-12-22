@@ -27,50 +27,42 @@ describe("videoCatalog: 31 видеомодель ElevenLabs MCP", () => {
   });
 });
 
-describe("videoPriceOf: creditsPerSecond × duration × 0,1 × markup", () => {
+describe("videoPriceOf: creditsPerSecond × duration", () => {
   it("Veo 3.1 Fast: 1080p 8 с со звуком (909 EL/с) и без звука (606 EL/с)", () => {
-    // 909 × 8 = 7272 EL → 728; 606 × 8 = 4848 EL → 485
-    expect(price("veo-3.1-fast", { resolution: "1080p", duration: 8, sound: true }).perVariant).toBe(728);
-    expect(price("veo-3.1-fast", { resolution: "1080p", duration: 8, sound: false }).perVariant).toBe(485);
-    // 4K со звуком: 2121 × 4 = 8484 EL → 849
-    expect(price("veo-3.1-fast", { resolution: "4K", duration: 4, sound: true }).perVariant).toBe(849);
+    expect(price("veo-3.1-fast", { resolution: "1080p", duration: 8, sound: true }).perVariant).toBe(7272);
+    expect(price("veo-3.1-fast", { resolution: "1080p", duration: 8, sound: false }).perVariant).toBe(4848);
+    expect(price("veo-3.1-fast", { resolution: "4K", duration: 4, sound: true }).perVariant).toBe(8484);
   });
 
   it("Kling 3.0 Pro: 1080p со звуком дороже, чем без; 4K без разницы по звуку", () => {
-    // 1080p true: 1019 × 5 = 5095 EL → 510; false: 679 × 5 = 3395 EL → 340
     const withSound = price("kling-3.0-pro", { resolution: "1080p", duration: 5, sound: true }).perVariant;
     const without = price("kling-3.0-pro", { resolution: "1080p", duration: 5, sound: false }).perVariant;
-    expect(withSound).toBe(510);
-    expect(without).toBe(340);
+    expect(withSound).toBe(5095);
+    expect(without).toBe(3395);
     expect(withSound).toBeGreaterThan(without);
-    // 4K: 2546 × 5 = 12730 EL → 1273
-    expect(price("kling-3.0-pro", { resolution: "4K", duration: 5, sound: true }).perVariant).toBe(1273);
-    expect(price("kling-3.0-pro", { resolution: "4K", duration: 5, sound: false }).perVariant).toBe(1273);
+    expect(price("kling-3.0-pro", { resolution: "4K", duration: 5, sound: true }).perVariant).toBe(12730);
+    expect(price("kling-3.0-pro", { resolution: "4K", duration: 5, sound: false }).perVariant).toBe(12730);
   });
 
   it("Seedance 2.5 и HappyWan: прямое умножение без доплат и площади кадра", () => {
-    // Seedance 2.5 720p: 2801 × 5 = 14005 EL → 1401
-    expect(price("seedance-2.5", { resolution: "720p", duration: 5 }).perVariant).toBe(1401);
-    // HappyWan 480p: 303 × 5 = 1515 EL → 152; 1080p: 1212 × 6 = 7272 EL → 728
-    expect(price("happywan", { resolution: "480p", duration: 5 }).perVariant).toBe(152);
-    expect(price("happywan", { resolution: "1080p", duration: 6 }).perVariant).toBe(728);
+    expect(price("seedance-2.5", { resolution: "1080p", duration: 10 }).perVariant).toBe(62660);
+    expect(price("seedance-2.5", { resolution: "720p", duration: 5 }).perVariant).toBe(14005);
+    expect(price("happywan", { resolution: "480p", duration: 5 }).perVariant).toBe(1515);
+    expect(price("happywan", { resolution: "1080p", duration: 6 }).perVariant).toBe(7272);
   });
 
   it("Kling 4.0: звук всегда, флаг sound цену не меняет", () => {
-    // 720p: 952 × 5 = 4760 EL → 476
-    expect(price("kling-4.0", { resolution: "720p", duration: 5, sound: true }).perVariant).toBe(476);
-    expect(price("kling-4.0", { resolution: "720p", duration: 5 }).perVariant).toBe(476);
+    expect(price("kling-4.0", { resolution: "720p", duration: 5, sound: true }).perVariant).toBe(4760);
+    expect(price("kling-4.0", { resolution: "720p", duration: 5 }).perVariant).toBe(4760);
   });
 
-  it("наценка применяется до округления, итог = perVariant × count", () => {
-    // 952 × 5 = 4760 EL × 0,1 × 1,5 = 714
-    expect(price("kling-4.0", { resolution: "720p", duration: 5 }, 1.5).perVariant).toBe(714);
-    // 679 × 5 = 3395 EL × 0,1 × 1,5 = 509,25 → 510
-    expect(price("kling-3.0-pro", { resolution: "1080p", duration: 5, sound: false }, 1.5).perVariant).toBe(510);
+  it("наценка не применяется, итог = perVariant × count", () => {
+    expect(price("kling-4.0", { resolution: "720p", duration: 5 }, 1.5).perVariant).toBe(4760);
+    expect(price("kling-3.0-pro", { resolution: "1080p", duration: 5, sound: false }, 1.5).perVariant).toBe(3395);
 
     const multi = price("kling-4.0", { resolution: "720p", duration: 5, count: 3 });
-    expect(multi.perVariant).toBe(476);
-    expect(multi.total).toBe(1428);
+    expect(multi.perVariant).toBe(4760);
+    expect(multi.total).toBe(14280);
   });
 
   it("videoCatalogFor подхватывает переопределения из withElevenLabsOverrides", () => {
@@ -84,7 +76,7 @@ describe("videoPriceOf: creditsPerSecond × duration × 0,1 × markup", () => {
     });
     const customCatalog = videoCatalogFor(overridden);
     const kling = customCatalog.find((m) => m.id === "kling-4.0")!;
-    expect(videoPriceOf(kling, { resolution: "720p", duration: 5, count: 1 }, 1)).toEqual({ perVariant: 500, total: 500 });
+    expect(videoPriceOf(kling, { resolution: "720p", duration: 5, count: 1 }, 1)).toEqual({ perVariant: 5000, total: 5000 });
     expect(videoPriceVersion(1, customCatalog)).not.toBe(videoPriceVersion(1, videoCatalog));
   });
 

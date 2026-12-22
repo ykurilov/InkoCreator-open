@@ -86,6 +86,15 @@ describe("POST /api/generations", () => {
     expect(unsupported.status).toBe(422);
   });
 
+  it("старый запрос Flare с Авто сохраняет явный формат 1:1 для MCP", async () => {
+    const { db, post } = await setup(10_000);
+    const response = await post(launchBody({ modelId: "gpt-image-2.6-flare", quality: "medium", resolution: "1K", aspect: "auto", count: 1 }));
+    expect(response.status).toBe(201);
+    const { generation } = await response.json();
+    const [saved] = await db.select().from(generations).where(eq(generations.id, generation.id));
+    expect(saved!.params).toMatchObject({ aspect: "1:1" });
+  });
+
   it("«Без фона» у GPT Image 2.6: цена та же, что с фоном, в параметрах и карточке", async () => {
     const { db, post } = await setup(10_000);
     const plain = launchBody({ modelId: "gpt-image-2.6-flare", quality: "low", aspect: "1:1", count: 1 });
@@ -460,29 +469,12 @@ describe("prepareLaunch и запуск от агента", () => {
     expect(dupPlan.prompt).toBe("соедини @Image_2 и @Image_1");
   });
 
-  it("F5: одновременное изменение priceMarkup или блокировка пользователя перед транзакцией commitLaunch отклоняет запуск без списания", async () => {
+  it("F5: блокировка пользователя перед транзакцией commitLaunch отклоняет запуск без списания", async () => {
     const { db, deps, session } = await setup(5_000);
     const body = launchBody({ count: 1, prompt: "тест гонки" });
     const { clientId: _c, expectedPrice: _p, ...asked } = body;
     const plan = await prepareLaunch(deps, session.user.id, asked);
 
-    // 1. Администратор меняет персональную наценку пользователя до транзакции commitLaunch
-    await db.update(users).set({ priceMarkup: plan.client.markup + 0.5 }).where(eq(users.id, session.user.id));
-
-    await expect(
-      commitLaunch(deps, session.user.id, plan, {
-        clientId: crypto.randomUUID(),
-        requestHash: requestHashOf(asked),
-        modelId: body.modelId,
-        count: body.count,
-      }),
-    ).rejects.toSatisfy((error: unknown) => error instanceof HttpError && error.status === 409 && error.code === "price_changed");
-
-    const afterMarkup = await countRows(db, session.user.id);
-    expect(afterMarkup.gens).toBe(0);
-    expect(afterMarkup.operations).toBe(0);
-
-    // 2. Администратор блокирует пользователя до транзакции commitLaunch
     await db.update(users).set({ priceMarkup: plan.client.markup, access: "blocked" }).where(eq(users.id, session.user.id));
 
     await expect(
@@ -731,7 +723,11 @@ describe("prepareLaunch и запуск от агента", () => {
     try {
       // 1. F6: между prepare и commitLaunch пересчёт цены бросает ошибку (исчезла ячейка цены) → 503 unavailable, не 500
       const planMissingCell = await prepareLaunch(deps, session.user.id, draft);
-      await updateServiceSettings(db, { priceMarkup: 1.5 });
+      await updateServiceSettings(db, {
+        elevenlabsOverrides: { images: {
+          "gpt-image-2.6-sunburst": { credits: { low: { "1K": { "1:1": 222 } } }, perReferenceCredits: 1 },
+        } },
+      });
       const planWithBrokenRecalc = {
         ...planMissingCell,
         priceAtSettings: () => {
@@ -747,13 +743,13 @@ describe("prepareLaunch и запуск от агента", () => {
         }),
       ).rejects.toSatisfy((error: unknown) => error instanceof HttpError && error.status === 503 && error.code === "unavailable");
 
-      // 2. F8 (overflow): экстремальная ставка × 0,1 × наценка > MAX_CREDITS_INT → 503 unavailable, а не 500 от PG integer out of range
+      // 2. F8 (overflow): экстремальная ставка > MAX_CREDITS_INT → 503 unavailable, а не 500 от PG integer out of range
       await updateServiceSettings(db, {
         priceMarkup: 100,
         elevenlabsOverrides: {
           images: {
             "gpt-image-2.6-sunburst": {
-              credits: { low: { "1K": { "1:1": 250_000_000 } } },
+              credits: { low: { "1K": { "1:1": 2_100_000_000 } } },
               perReferenceCredits: 1,
             },
           },

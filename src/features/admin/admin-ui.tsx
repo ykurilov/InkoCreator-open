@@ -5,7 +5,7 @@ import type { AdminKeySet, AntidebotProfileBody } from "@shared/api/key-sets";
 import { ApiRequestError } from "@/lib/api";
 import { adminKeys, updateKeySet } from "./admin-api";
 import { CopyButton } from "./CopyButton";
-import { datePresetValue, generatePassword } from "./format";
+import { accessAfterHours, accessEndFields, accessEndIso, accessZone, datePresetValue, generatePassword, type AccessEnd } from "./format";
 import { keySetOptionView, patchKeySetInCache } from "./mcp-status";
 
 export type ProxyProtocol = NonNullable<AntidebotProfileBody["protocol"]>;
@@ -87,6 +87,37 @@ export function PasswordActions({ password, onGenerate }: { password: string; on
   );
 }
 
+export function AccessEndFields({ label, value, onChange, disabled, clearable }: {
+  label: string; value: AccessEnd; onChange(value: AccessEnd): void; disabled: boolean; clearable?: boolean;
+}) {
+  const iso = accessEndIso(value);
+  const pickDate = (date: string) => onChange(date ? { date, time: value.time || "23:59" } : accessEndFields(null));
+  return (
+    <div className="flex w-full min-w-0 flex-col gap-2">
+      <div className="flex flex-wrap gap-2">
+        <div className="min-w-0 flex-[2_1_10rem]">
+          <TextField label={label} type="date" value={value.date} disabled={disabled} onChange={(e) => pickDate(e.target.value)} />
+        </div>
+        <div className="min-w-0 flex-[1_1_8rem]">
+          <TextField label="Время окончания" type="time" value={value.time} disabled={disabled || !value.date}
+            onChange={(e) => onChange({ ...value, time: e.target.value })}
+            error={value.date && !iso ? "Укажите время" : undefined} />
+        </div>
+      </div>
+      <p className="m-0 text-xs text-[var(--yk-muted)]">
+        Местное время ({accessZone(iso)}). {clearable && !value.date ? "Без даты доступ бессрочный." : "Часы отсчитываются от текущего момента."}
+      </p>
+      <div className="flex flex-wrap gap-1.5">
+        {[1, 3, 6].map((hours) => (
+          <Button key={hours} type="button" variant="outline" size="sm" disabled={disabled}
+            onClick={() => onChange(accessAfterHours(hours))}>На {hours} ч</Button>
+        ))}
+      </div>
+      <DatePresets onPick={pickDate} showClear={clearable && !!value.date} onClear={() => pickDate("")} disabled={disabled} />
+    </div>
+  );
+}
+
 export function DatePresets({
   onPick,
   showClear,
@@ -97,7 +128,7 @@ export function DatePresets({
   onPick(date: string): void;
   showClear?: boolean;
   onClear?: () => void;
-  extra?: { label: string; value: string } | null;
+  extra?: { label: string; onPick(): void } | null;
   disabled?: boolean;
 }) {
   return (
@@ -106,7 +137,7 @@ export function DatePresets({
       <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={() => onPick(datePresetValue("+30d"))}>+30 дн.</Button>
       <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={() => onPick(datePresetValue("eom"))}>Конец месяца</Button>
       {extra && (
-        <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={() => onPick(extra.value)}>{extra.label}</Button>
+        <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={extra.onPick}>{extra.label}</Button>
       )}
       {showClear && onClear && (
         <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={onClear}>Бессрочно</Button>

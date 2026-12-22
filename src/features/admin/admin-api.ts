@@ -1,10 +1,10 @@
 import type { AdminUser, CreateUserBody, DebitBody, GrantBody, GrantResponse, ListUsersResponse, OperationsPage, UpdateUserBody, UserResponse } from "@shared/api/admin";
 import type {
-  AdminPricing, AntidebotBrowserStartBody, AntidebotBrowserStartResponse, AntidebotBrowserStopResponse,
+  AntidebotBrowserStartBody, AntidebotBrowserStartResponse, AntidebotBrowserStopResponse,
   AntidebotCheckProxyResponse, AntidebotMcpConnectResponse, AntidebotMcpDisconnectResponse, AntidebotMcpStatusResponse,
   AntidebotProfileBody, AntidebotProfileResponse, CreateKeySetBody, DeleteKeySetResponse, ElevenLabsOverridesBody,
   ElevenLabsPricingResponse, KeyCheckResponse, KeySetResponse, KeySetsResponse, SplitCreditsBody, SplitCreditsResponse,
-  UpdateKeySetBody, UpdatePricingBody,
+  UpdateKeySetBody,
 } from "@shared/api/key-sets";
 import type { UsersFilter } from "@shared/api/admin-reports";
 import type { AdminModelsDto, AdminModelsKind } from "@shared/api/model-sets";
@@ -18,7 +18,6 @@ export const adminKeys = {
   operations: (userId: string) => ["admin", "operations", userId] as const,
   models: ["admin", "models"] as const,
   keySets: ["admin", "key-sets"] as const,
-  pricing: ["admin", "pricing"] as const,
   elevenLabsPricing: ["admin", "pricing", "elevenlabs"] as const,
 };
 
@@ -69,7 +68,5 @@ export const finalizeAntidebotMcp = (id: string, body: { force?: boolean } = {},
 export const disconnectAntidebotMcp = (id: string) => post<AntidebotMcpDisconnectResponse>(`/api/admin/key-sets/${id}/antidebot/mcp/disconnect`);
 export const splitKeySetCredits = (id: string, body: SplitCreditsBody & { expectedUserIds?: string[] }) => post<SplitCreditsResponse>(`/api/admin/key-sets/${id}/split-credits`, body);
 
-export const loadPricing = () => api<AdminPricing>("/api/admin/pricing");
-export const savePricing = (body: UpdatePricingBody) => sendJson<AdminPricing>("PATCH", "/api/admin/pricing", body);
 export const loadElevenLabsPricing = () => api<ElevenLabsPricingResponse>("/api/admin/pricing/elevenlabs");
 export const saveElevenLabsOverrides = (body: ElevenLabsOverridesBody) => sendJson<ElevenLabsPricingResponse>("PUT", "/api/admin/pricing/elevenlabs", body);

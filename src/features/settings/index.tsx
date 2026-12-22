@@ -1,6 +1,7 @@
 import { DesktopIcon, MoonIcon, SunIcon } from "@phosphor-icons/react";
 import { SegmentedControl } from "@ykurilov/ds-react";
-import { Link } from "wouter";
+import { Link, Redirect } from "wouter";
+import { useSessionUser } from "@/app/session";
 import { useTheme, type ThemeChoice } from "@/app/theme";
 import { AccountSection } from "./account/AccountSection";
 import { CreditsSection } from "./credits/CreditsSection";
@@ -31,11 +32,13 @@ function AppearanceSection() {
 }
 
 export function SettingsPage({ section }: { section: SettingsSection }) {
+  const admin = useSessionUser().role === "admin";
+  if (section === "mcp" && !admin) return <Redirect to="/settings" replace />;
   const sections = [
     { id: "appearance", href: "/settings", label: "Оформление" },
     { id: "models", href: "/settings/models", label: "Мои модели" },
     { id: "credits", href: "/settings/credits", label: "Кредиты" },
-    { id: "mcp", href: "/settings/mcp", label: "ИИ-агент" },
+    ...(admin ? [{ id: "mcp", href: "/settings/mcp", label: "ИИ-агент" }] : []),
     { id: "account", href: "/settings/account", label: "Аккаунт" },
   ];
   const body = section === "models" ? <ModelsSection /> : section === "credits" ? <CreditsSection /> : section === "mcp" ? <McpSection /> : section === "account" ? <AccountSection /> : <AppearanceSection />;

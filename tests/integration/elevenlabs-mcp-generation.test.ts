@@ -1450,7 +1450,7 @@ describe("ElevenLabs MCP: полный цикл генерации через ke
 
     const access = (await registry.access(keySetId))!;
     const catalog = providerCatalog(access);
-    const user = await loginAs(db, { keySetId, balance: 20_000 });
+    const user = await loginAs(db, { keySetId, balance: 200_000 });
 
     const uploadRefImage = async (name: string) => {
       const form = new FormData();

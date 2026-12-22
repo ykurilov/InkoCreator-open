@@ -143,6 +143,9 @@ export const users = pgTable(
     expiringSettleAt: timestamp("expiring_settle_at", { withTimezone: true }),
     /** Набор ключей клиента; нет — генерировать нельзя. */
     keySetId: uuid("key_set_id").references(() => keySets.id),
+    /** Масштаб отображения в интерфейсе. Не участвует в расчётах кошелька. */
+    creditScale: doublePrecision("credit_scale"),
+    creditCurrency: text("credit_currency", { enum: ["RUB", "USD", "EUR"] }),
     /** Своя наценка клиента; нет — общая из настроек сервиса. */
     priceMarkup: doublePrecision("price_markup"),
   },

@@ -2,7 +2,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { withTransaction, type Tx } from "../db/client.ts";
 import { newId } from "../db/ids.ts";
-import { creditOperations } from "../db/schema.ts";
+import { creditOperations, users } from "../db/schema.ts";
 import { isUniqueViolation } from "../db/violations.ts";
 import { HttpError, invalid } from "../http/errors.ts";
 import { insertLot, returnableLots, returnToLots, takeFromLots } from "./lots.ts";
@@ -19,7 +19,7 @@ export class InsufficientCreditsError extends Error {
   }
 }
 
-export type GrantInput = { userId: string; amount: number; actorId: string | null; reason: string | null; clientId: string; expiresAt?: Date | null };
+export type GrantInput = { expectedRate?: { currency: string; rate: number }; userId: string; amount: number; actorId: string | null; reason: string | null; clientId: string; expiresAt?: Date | null };
 export type DebitInput = { userId: string; amount: number; actorId: string; reason: string | null; clientId: string };
 export type ChargeInput = { userId: string; generationId: string; amount: number };
 export type RefundInput = { userId: string; generationId: string; variantIndex: number; amount: number; reason: string };
@@ -66,6 +66,11 @@ export async function grantInTx(deps: CreditsDeps, tx: Tx, input: GrantInput): P
   if (existing) {
     if (existing.userId !== input.userId || existing.amount !== input.amount) throw conflict(GRANT_ID_TAKEN);
     return { operation: existing, balance: wallet.balance, repeated: true };
+  }
+  if (input.expectedRate) {
+    const [current] = await tx.select({ currency: users.creditCurrency, rate: users.creditScale }).from(users).where(eq(users.id, input.userId));
+    if (current?.currency !== input.expectedRate.currency || current.rate !== input.expectedRate.rate)
+      throw conflict("Изменились валюта или курс кредитов. Проверьте сумму перед начислением.");
   }
   if (expiresAt && expiresAt.getTime() <= deps.clock.now().getTime()) throw invalid([{ path: "expiresAt", message: "Срок кредитов уже прошёл" }]);
   const lotId = expiresAt ? await insertLot(tx, { userId: input.userId, credits: input.amount, expiresAt }) : null;

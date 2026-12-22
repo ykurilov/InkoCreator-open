@@ -128,7 +128,7 @@ function defineModel(spec: ModelSpec): CatalogModel {
 /** 31 модель картинок ElevenLabs MCP. Пропорции модели — те, у которых есть размер при каждом её разрешении. */
 export const MODELS: CatalogModel[] = /* @__PURE__ */ [
   defineModel({ id: "gpt-image-2.6-sunburst", name: "GPT Image 2.6 Sunburst", note: "Лучше 2.5 по качеству, но «Черновик» и «Обычное» в 3–4 раза дороже. Аккуратнее Flare на правках, медленнее", ...GPT_MCP }),
-  defineModel({ id: "gpt-image-2.6-flare", name: "GPT Image 2.6 Flare", note: "Лучше 2.5 по качеству, но «Черновик» и «Обычное» в 3–4 раза дороже. Быстрее Sunburst при той же цене", ...GPT_MCP }),
+  defineModel({ id: "gpt-image-2.6-flare", name: "GPT Image 2.6 Flare", note: "Лучше 2.5 по качеству, но «Черновик» и «Обычное» в 3–4 раза дороже. Быстрее Sunburst при той же цене", ...GPT_MCP, auto: null }),
   defineModel({ id: "gpt-image-2.5-sunburst", name: "GPT Image 2.5 Sunburst", note: "Дешевле 2.6 — для набросков и черновиков. Аккуратнее Flare на правках, но примерно вдвое медленнее", ...GPT_MCP }),
   defineModel({ id: "gpt-image-2.5-flare", name: "GPT Image 2.5 Flare", note: "Дешевле 2.6 — для набросков и черновиков. Быстрее Sunburst при той же цене", ...GPT_MCP }),
   defineModel({ id: "gpt-image-2", name: "GPT Image 2", note: "Прошлое поколение GPT Image: «Черновик» — самый дешёвый у ElevenLabs, «Высокое» — дорогое. Без прозрачного фона, до 10 референсов", qualities: GPT_QUALITIES.slice(0, 3), sizes: GPT_SIZES, auto: GPT_AUTO, maxReferences: 10 }),

@@ -315,7 +315,7 @@ describe("Client MCP REST /api/mcp-token & /mcp endpoint", () => {
     );
   });
 
-  it("tools: get_balance & list_models (respecting per-client markup and search/kind filters)", async () => {
+  it("tools: get_balance & list_models (ignoring legacy markup and search/kind filters)", async () => {
     const client1 = await loginMcpUser({ balance: 1500, priceMarkup: 1 });
     const client2 = await loginMcpUser({ balance: 1500, priceMarkup: 2 });
     const { token: token1 } = await issueMcpToken(client1);
@@ -353,7 +353,7 @@ describe("Client MCP REST /api/mcp-token & /mcp endpoint", () => {
     const m1 = img1.data.models.find((m) => m.id === "nano-banana-3")!;
     const m2 = img2.data.models.find((m) => m.id === "nano-banana-3")!;
     expect(m1.samplePrices["1K"]).toBeGreaterThan(0);
-    expect(m2.samplePrices["1K"]).toBeGreaterThan(m1.samplePrices["1K"]!);
+    expect(m2.samplePrices["1K"]).toBe(m1.samplePrices["1K"]!);
 
     const vids = await callTool<{ models: { id: string; kind: string; rates: { resolution: string; creditsPerSecond: number }[] }[] }>(
       token1,

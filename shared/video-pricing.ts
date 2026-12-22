@@ -35,4 +35,4 @@ function shortHash(text: string): string {
 export type VideoPricing = { markup: number; version: string };
 
 export const videoPriceVersion = (markup: number, models: VideoModel[]): string =>
-  `video-${shortHash(JSON.stringify([markup, models.map((m) => [m.id, m.rates])]))}`;
+  `video-${shortHash(JSON.stringify(["credits-1to1", markup, models.map((m) => [m.id, m.rates])]))}`;

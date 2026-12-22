@@ -1,15 +1,14 @@
-// Доступ клиента к набору ключей и наценке.
+// Доступ клиента к набору ключей и валюте.
 import { eq } from "drizzle-orm";
 import type { Config } from "../config.ts";
 import type { Db, Tx } from "../db/client.ts";
 import { keySets, users } from "../db/schema.ts";
 import type { ProviderAccess } from "../generation/provider-choice.ts";
 import { HttpError } from "../http/errors.ts";
-import { loadServiceSettings } from "../service-settings/index.ts";
 import { keySetsOf, type KeySetRegistry } from "./registry.ts";
 
 export type ClientBlock = "no_key_set" | "key_set_disabled" | "key_set_unavailable";
-export type ClientAccess = { keySetId: string | null; blocked?: ClientBlock; access: ProviderAccess; markup: number };
+export type ClientAccess = { keySetId: string | null; blocked?: ClientBlock; access: ProviderAccess; markup: number; creditScale?: number; creditCurrency?: "RUB" | "USD" | "EUR" | null };
 
 export const CLIENT_BLOCK_MESSAGES: Record<ClientBlock, string> = {
   no_key_set: "Генерация пока не подключена: администратор ещё не назначил вам набор ключей",
@@ -20,18 +19,15 @@ export const CLIENT_BLOCK_MESSAGES: Record<ClientBlock, string> = {
 type Deps = { config: Config; db: Db; keySets?: KeySetRegistry };
 
 export async function clientAccessFor(deps: Deps, userId: string): Promise<ClientAccess> {
-  const [[user], settings] = await Promise.all([
-    deps.db.select({ keySetId: users.keySetId, priceMarkup: users.priceMarkup }).from(users).where(eq(users.id, userId)),
-    loadServiceSettings(deps.db),
-  ]);
-  const markup = user?.priceMarkup ?? settings.priceMarkup;
+  const [user] = await deps.db.select({ keySetId: users.keySetId, creditScale: users.creditScale, creditCurrency: users.creditCurrency }).from(users).where(eq(users.id, userId));
+  const pricing = { markup: 1, creditScale: user?.creditCurrency ? user.creditScale ?? 1 : 1, creditCurrency: user?.creditCurrency };
   const keySetId = user?.keySetId ?? null;
-  if (!keySetId) return { keySetId: null, blocked: "no_key_set", access: {}, markup };
+  if (!keySetId) return { keySetId: null, blocked: "no_key_set", access: {}, ...pricing };
   const registry = keySetsOf(deps);
   const [status, access] = await Promise.all([registry.status(keySetId), registry.access(keySetId)]);
-  if (status?.broken) return { keySetId, blocked: "key_set_unavailable", access: {}, markup };
-  if (!status || !status.enabled || status.archived) return { keySetId, blocked: "key_set_disabled", access: {}, markup };
-  return { keySetId, access, markup };
+  if (status?.broken) return { keySetId, blocked: "key_set_unavailable", access: {}, ...pricing };
+  if (!status || !status.enabled || status.archived) return { keySetId, blocked: "key_set_disabled", access: {}, ...pricing };
+  return { keySetId, access, ...pricing };
 }
 
 export async function launchAccessFor(deps: Deps, userId: string): Promise<ClientAccess & { keySetId: string }> {

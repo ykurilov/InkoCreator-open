@@ -157,9 +157,8 @@ describe("API админа: наборы ключей", () => {
 describe("API админа: цены", () => {
   it("общая наценка; правки таблицы ElevenLabs меняют итоговую таблицу и её версию", async () => {
     const { send } = await asAdmin();
-    const pricing = await (await send("PATCH", "/api/admin/pricing", { priceMarkup: 1.5 })).json();
-    expect(pricing).toEqual({ priceMarkup: 1.5 });
-    expect(await (await send("GET", "/api/admin/pricing")).json()).toEqual(pricing);
+    expect((await send("PATCH", "/api/admin/pricing", { priceMarkup: 1.5 })).status).toBe(422);
+    expect(await (await send("GET", "/api/admin/pricing")).json()).toEqual({ priceMarkup: 1 });
     expect((await send("PATCH", "/api/admin/pricing", { priceMarkup: 0 })).status).toBe(422);
 
     const override = { credits: { low: { "1K": { "*": 60 } } }, perReferenceCredits: 80 };
@@ -175,13 +174,13 @@ describe("API админа: цены", () => {
 });
 
 describe("клиент и его набор", () => {
-  it("админ привязывает набор и наценку; в списке пользователей они видны", async () => {
+  it("админ привязывает набор без наценки", async () => {
     const { send, db } = await asAdmin();
     const setId = await createTestKeySet(db, { name: "Для привязки" });
     const client = await loginAs(db, { keySetId: null });
-    const response = await send("PATCH", `/api/admin/users/${client.user.id}`, { keySetId: setId, priceMarkup: 2.5 });
+    const response = await send("PATCH", `/api/admin/users/${client.user.id}`, { keySetId: setId, priceMarkup: null });
     expect(response.status).toBe(200);
-    expect((await response.json()).user).toMatchObject({ keySetId: setId, priceMarkup: 2.5 });
+    expect((await response.json()).user).toMatchObject({ keySetId: setId, priceMarkup: null });
     expect((await send("PATCH", `/api/admin/users/${client.user.id}`, { keySetId: crypto.randomUUID() })).status).toBe(404);
   });
 
@@ -211,19 +210,37 @@ describe("клиент и его набор", () => {
     expect(await launch.json()).toMatchObject({ error: "key_set_disabled" });
   });
 
-  it("своя наценка клиента: цена в студии и проверка при запуске — с ней, генерация её запоминает", async () => {
+  it("курс валюты меняет отображение, оставляя баланс и стоимость запуска в кредитах студии", async () => {
+    const { send, db, app } = await asAdmin();
+    const client = await loginAs(db, { balance: 600_000 });
+    const path = `/api/admin/users/${client.user.id}`;
+    expect((await send("PATCH", path, { creditScale: 0 })).status).toBe(422);
+    expect((await send("PATCH", path, { creditScale: 10 })).status).toBe(200);
+    const boot = await (await app.request("/api/bootstrap", { headers: client.headers })).json();
+    expect(boot).toMatchObject({ balance: 600_000, catalog: { creditScale: 1, markup: 1 } });
+    expect((await send("PATCH", path, { creditCurrency: "RUB", creditScale: 0.002 })).status).toBe(200);
+    const rub = await (await app.request("/api/bootstrap", { headers: client.headers })).json();
+    expect(rub).toMatchObject({ balance: 600_000, catalog: { creditCurrency: "RUB", creditScale: 0.002 } });
+    const body = launchBody({ count: 1 });
+    const response = await app.request("/api/generations", jsonRequest(client.headers, body));
+    expect(response.status).toBe(201);
+    const [row] = await db.select().from(users).where(eq(users.id, client.user.id));
+    expect(row!.balance).toBe(600_000 - priceTotal(body));
+  });
+
+  it("старая персональная наценка не влияет на запуск, устаревшая цена отклоняется", async () => {
     const db = testDb.current.db;
     const { app } = createTestApp(db);
     const client = await loginAs(db, { priceMarkup: 2, balance: 10_000 });
     const body = launchBody({ count: 1 });
-    const stale = await app.request("/api/generations", jsonRequest(client.headers, body));
+    const stale = await app.request("/api/generations", jsonRequest(client.headers, { ...body, expectedPrice: 1 }));
     expect(stale.status).toBe(409);
     expect(await stale.json()).toMatchObject({ error: "price_changed", price: priceTotal(body, 2) });
     const response = await app.request("/api/generations", jsonRequest(client.headers, launchBody({ count: 1 }, 2)));
     expect(response.status).toBe(201);
     const { generation } = await response.json();
     const [row] = await db.select().from(generations).where(eq(generations.id, generation.id));
-    expect(row).toMatchObject({ priceMarkup: 2, keySetId: client.user.keySetId, priceTotal: priceTotal(body, 2) });
+    expect(row).toMatchObject({ priceMarkup: 1, keySetId: client.user.keySetId, priceTotal: priceTotal(body, 2) });
   });
 });
 
@@ -337,7 +354,7 @@ describe("доработки по ревью 3б", () => {
     expect(await launch.json()).toMatchObject({ error: "key_set_unavailable" });
   });
 
-  it("цены ElevenLabs — строго больше нуля; наценка меньше 1 допустима", async () => {
+  it("цены ElevenLabs — строго больше нуля; изменение множителя запрещено", async () => {
     const { send, db } = await asAdmin();
     const zero = { credits: { low: { "1K": { "*": 0 } } }, perReferenceCredits: 75 };
     expect((await send("PUT", "/api/admin/pricing/elevenlabs", { images: { "gpt-image-2": zero } })).status).toBe(422);
@@ -345,13 +362,11 @@ describe("доработки по ревью 3б", () => {
     expect((await send("PUT", "/api/admin/pricing/elevenlabs", { videos: { "veo-3": [zeroVideo] } })).status).toBe(422);
 
     const cheap = await send("PATCH", "/api/admin/pricing", { priceMarkup: 0.5 });
-    expect(cheap.status).toBe(200);
-    expect(await cheap.json()).toEqual({ priceMarkup: 0.5 });
+    expect(cheap.status).toBe(422);
     expect(await (await send("PATCH", "/api/admin/pricing", { priceMarkup: 1 })).json()).toEqual({ priceMarkup: 1 });
 
     const client = await loginAs(db);
-    const user = await (await send("PATCH", `/api/admin/users/${client.user.id}`, { priceMarkup: 0.8 })).json();
-    expect(user.user).toMatchObject({ priceMarkup: 0.8 });
+    expect((await send("PATCH", `/api/admin/users/${client.user.id}`, { priceMarkup: 0.8 })).status).toBe(422);
   });
 
   it("запуск перепроверяет набор в транзакции: набор выключили или убрали в архив в обход кэша — 403", async () => {

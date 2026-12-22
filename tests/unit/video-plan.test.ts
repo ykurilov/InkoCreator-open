@@ -391,10 +391,10 @@ describe("planVideo: цена (EL × 0,1)", () => {
     expect(result.price.perVariant).toBe(expected.perVariant);
   });
 
-  it("наценка из pricing увеличивает цену", () => {
+  it("старый множитель не меняет цену", () => {
     const base = plan("minimax-h3", { resolution: "480p", duration: 5 }, 1).price.perVariant;
     const marked = plan("minimax-h3", { resolution: "480p", duration: 5 }, 1.5).price.perVariant;
-    expect(marked).toBeGreaterThan(base);
+    expect(marked).toBe(base);
   });
 });
 

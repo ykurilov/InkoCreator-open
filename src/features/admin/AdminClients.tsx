@@ -8,7 +8,9 @@ import { ApiRequestError } from "@/lib/api";
 import { adminKeys, getUser, listUsers, usersCsvUrl, usersSearch } from "./admin-api";
 import { QueryLoadError } from "./admin-ui";
 import { CreateClientDialog } from "./CreateClientDialog";
-import { clientStatus, formatCredits, formatDay, formatExpiringSummary, formatMarkup } from "./format";
+import { creditRateText } from "./markup";
+import { currencySymbol, displayCredits } from "@shared/credit-display";
+import { clientStatus, formatCredits, formatDate, formatDay, formatExpiringSummary } from "./format";
 import { useKeySets } from "./queries";
 import { UserDetails } from "./UserDetails";
 
@@ -302,7 +304,7 @@ export function AdminClients({ userId }: { userId?: string } = {}) {
                 <TableHeaderCell>Клиент</TableHeaderCell>
                 <TableHeaderCell className="hidden md:table-cell">Статус</TableHeaderCell>
                 <TableHeaderCell className="hidden lg:table-cell">Набор MCP</TableHeaderCell>
-                <TableHeaderCell className="hidden lg:table-cell">Наценка</TableHeaderCell>
+                <TableHeaderCell className="hidden lg:table-cell">Валюта</TableHeaderCell>
                 <TableHeaderCell numeric>Баланс</TableHeaderCell>
                 <TableHeaderCell className="hidden md:table-cell">Доступ до</TableHeaderCell>
                 <TableHeaderCell className="hidden xl:table-cell">Последний вход</TableHeaderCell>
@@ -332,7 +334,7 @@ export function AdminClients({ userId }: { userId?: string } = {}) {
                       {user.role === "admin" && <span className="block text-xs font-normal opacity-70">Админ</span>}
                       <span className="mt-1 block md:hidden"><Chip tone={status.tone}>{status.label}</Chip></span>
                       <span className="mt-1 block text-xs font-normal opacity-70 lg:hidden">
-                        {setView.text} · {user.priceMarkup === null ? "наценка общая" : `наценка ${formatMarkup(user.priceMarkup)}`} · доступ {user.accessUntil ? `до ${formatDay(user.accessUntil)}` : "бессрочно"} · вход: {lastSeen}
+                        {setView.text} · {user.creditCurrency ? displayCredits(user.balance, user) : "Кредиты"} · доступ {user.accessUntil ? `до ${formatDate(user.accessUntil)}` : "бессрочно"} · вход: {lastSeen}
                       </span>
                       <span className="hidden text-xs font-normal opacity-70 lg:block xl:hidden">
                         Последний вход: {lastSeen}
@@ -343,7 +345,7 @@ export function AdminClients({ userId }: { userId?: string } = {}) {
                       {setView.muted ? <span className="opacity-70">{setView.text}</span> : setView.text}
                     </TableCell>
                     <TableCell className="hidden lg:table-cell">
-                      {user.priceMarkup === null ? <span className="opacity-70">общая</span> : formatMarkup(user.priceMarkup)}
+                      {user.creditCurrency ? `${creditRateText(user.creditScale)} кр. за 1 ${currencySymbol(user.creditCurrency)}` : "Кредиты"}
                     </TableCell>
                     <TableCell numeric>
                       {formatCredits(user.balance)}
@@ -353,7 +355,7 @@ export function AdminClients({ userId }: { userId?: string } = {}) {
                         </span>
                       )}
                     </TableCell>
-                    <TableCell className="hidden md:table-cell">{user.accessUntil ? formatDay(user.accessUntil) : "Бессрочно"}</TableCell>
+                    <TableCell className="hidden md:table-cell">{user.accessUntil ? formatDate(user.accessUntil) : "Бессрочно"}</TableCell>
                     <TableCell className="hidden xl:table-cell">
                       <span className={user.lastSeenAt ? undefined : "opacity-70"}>{lastSeen}</span>
                     </TableCell>

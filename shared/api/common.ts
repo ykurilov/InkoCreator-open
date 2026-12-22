@@ -1,5 +1,9 @@
 import { z } from "zod";
 
+// Лимит одной операции на клиента в кредитах студии.
+export const MAX_GRANT = 10_000_000;
+export const MAX_SPLIT_CREDITS = 2 * MAX_GRANT;
+
 // Общие схемы API: ошибка, курсор, пользователь сессии и переиспользуемые поля Zod.
 
 export const errorCodes = [

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { AdminPricing, ElevenLabsPricingResponse } from "@shared/api/key-sets";
+import type { ElevenLabsPricingResponse } from "@shared/api/key-sets";
 import type { ElevenLabsPriceTable } from "@shared/elevenlabs-prices";
 import { videoCatalog } from "@shared/video-models";
 import {
@@ -10,35 +10,11 @@ import {
   QUALITY_LABELS,
   summarizeDraftChanges,
   syncElevenLabsDraft,
-  syncRateDraft,
   videoSampleDurations,
 } from "@/features/admin/pricing-draft";
 
 // Синхронизация черновиков на вкладке «Цены»: фоновое обновление данных не затирает несохранённый ввод,
 // а чистая форма обновляется под свежие значения сервера.
-
-describe("syncRateDraft", () => {
-  const base: AdminPricing = { priceMarkup: 1.5 };
-  const serverUpdated: AdminPricing = { priceMarkup: 2 };
-
-  it("чистую форму обновляет под свежие значения сервера", () => {
-    const result = syncRateDraft(
-      { markupInput: "1,5", synced: base },
-      serverUpdated,
-    );
-    expect(result.markupInput).toBe("2");
-    expect(result.synced).toEqual(serverUpdated);
-  });
-
-  it("не затирает несохранённый ввод админа при фоновом обновлении", () => {
-    const result = syncRateDraft(
-      { markupInput: "3", synced: base },
-      serverUpdated,
-    );
-    expect(result.markupInput).toBe("3");
-    expect(result.synced).toEqual(serverUpdated);
-  });
-});
 
 describe("syncElevenLabsDraft", () => {
   const effectiveA: ElevenLabsPricingResponse["effective"] = {
@@ -151,8 +127,7 @@ describe("summarizeDraftChanges", () => {
 
   it("считает минимальную клиентскую цену модели без учёта доплаты за референс", () => {
     const cells = cellsOf(defaults).filter((c) => c.model === "model-a");
-    // 100 EL credits * 0.1 * 1.5 = 15 (а не perReferenceCredits = 10 -> 2).
-    expect(modelMinClientPrice(cells, defaults, 1.5)).toBe(15);
+    expect(modelMinClientPrice(cells, defaults, 1.5)).toBe(100);
   });
 });
 
@@ -165,11 +140,8 @@ describe("расчёт примера видеозаказа", () => {
 
   it("считает видеозаказ честно через videoPriceOf без накопления ошибки округления за секунду", () => {
     const veoFast = videoCatalog.find((m) => m.id === "veo-3.1-fast")!;
-    // 605 кредитов ElevenLabs/сек при наценке 1:
-    // за 1 сек = ceil(60.5) = 61 кр., наивно 61 * 8 = 488 кр.;
-    // честно через videoPriceOf: ceil(605 * 8 * 0.1) = ceil(484) = 484 кр.!
     const customRates = [{ resolution: "720p", sound: true, creditsPerSecond: 605 }];
-    expect(calculateVideoOrderPrice(veoFast, customRates, 0, 8, 1)).toBe(484);
-    expect(calculateVideoOrderPrice(veoFast, customRates, 0, 8, 1.5)).toBe(726);
+    expect(calculateVideoOrderPrice(veoFast, customRates, 0, 8, 1)).toBe(4840);
+    expect(calculateVideoOrderPrice(veoFast, customRates, 0, 8, 1.5)).toBe(4840);
   });
 });

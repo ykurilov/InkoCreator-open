@@ -8,8 +8,17 @@ async function signIn(page: Page, role: "user" | "admin") {
   expect(response.ok()).toBe(true);
 }
 
-test("клиент: создание, переключение клиентов, перезагрузка, перевыпуск и отзыв личного MCP-ключа", async ({ page }) => {
+test("клиент: вкладка ИИ-агента скрыта, старая ссылка возвращает в настройки", async ({ page }) => {
   await signIn(page, "user");
+  await page.goto("/settings/mcp");
+  await expect(page).toHaveURL(/\/settings$/);
+  await expect(page.getByTestId("settings-appearance")).toBeVisible();
+  await expect(page.getByRole("link", { name: "ИИ-агент" })).toHaveCount(0);
+  await expect(page.getByTestId("settings-mcp-key")).toHaveCount(0);
+});
+
+test("админ: создание, переключение клиентов, перезагрузка, перевыпуск и отзыв личного MCP-ключа", async ({ page }) => {
+  await signIn(page, "admin");
   await page.goto("/settings/mcp");
 
   const nav = page.getByRole("navigation", { name: "Разделы настроек" });

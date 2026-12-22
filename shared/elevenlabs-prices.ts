@@ -49,7 +49,7 @@ const RECRAFT_V4_IMG = stdImg({ "1K": 243, "2K": 1515 });
 const FLUX_3_VID = vid([["720p", 1031], ["1080p", 1758]]);
 
 export const ELEVENLABS_PRICES: ElevenLabsPriceTable = {
-  version: "el-2026-12-22.1",
+  version: "el-2026-12-22.2",
   images: {
     "gpt-image-2": qualImg({ low: { "1K": 48, "2K": 81, "4K": 124 }, medium: { "1K": 327, "2K": 647, "4K": 1300 }, high: { "1K": 1285, "2K": 2592, "4K": 5200 } }, 75),
     "gpt-image-2.5-flare": GPT_25_IMG,

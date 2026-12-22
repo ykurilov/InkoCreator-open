@@ -25,14 +25,14 @@ export const accessEnded = (state: Exclude<AccessState, "open">) =>
 
 export async function createAccount(
   db: Pick<Db, "insert">,
-  input: { email: string; password: string; name?: string | null; role?: UserRow["role"]; accessUntil?: Date | null; keySetId?: string | null; priceMarkup?: number | null },
+  input: { email: string; password: string; name?: string | null; role?: UserRow["role"]; accessUntil?: Date | null; keySetId?: string | null; creditCurrency?: UserRow["creditCurrency"]; creditScale?: number | null; priceMarkup?: number | null },
 ): Promise<UserRow> {
   const [created] = await db
     .insert(users)
     .values({
       id: newId(), email: normalizeEmail(input.email), passwordHash: await hashPassword(input.password),
       name: input.name?.trim() || null, role: input.role ?? "user", access: "active",
-      accessUntil: input.accessUntil ?? null, keySetId: input.keySetId ?? null, priceMarkup: input.priceMarkup ?? null,
+      accessUntil: input.accessUntil ?? null, keySetId: input.keySetId ?? null, priceMarkup: input.priceMarkup ?? null, creditScale: input.creditScale ?? null, creditCurrency: input.creditCurrency ?? null,
     })
     .onConflictDoNothing({ target: users.email })
     .returning();

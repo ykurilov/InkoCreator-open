@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildInviteText, datePresetValue, formatDay, formatExpiringSummary } from "@/features/admin/format";
+import { accessAfterHours, accessEndFields, accessEndIso, accessZone, formatDate, buildInviteText, datePresetValue, formatDay, formatExpiringSummary } from "@/features/admin/format";
 
 describe("formatExpiringSummary", () => {
   it("возвращает null, если срочных кредитов нет", () => {
@@ -33,6 +33,26 @@ describe("datePresetValue", () => {
   });
 });
 
+describe("окончание доступа", () => {
+  it("бессрочный доступ и 23:59 при выборе даты", () => {
+    const blank = accessEndFields(null);
+    expect(accessEndIso(blank)).toBeNull();
+    expect(accessEndIso({ ...blank, date: "2027-01-05" })).toBe(new Date(2027, 0, 5, 23, 59).toISOString());
+    expect(accessEndIso({ date: "2027-01-05", time: "" })).toBeNull();
+  });
+
+  it("сохраняет часы и минуты, включая полночь, в местном времени", () => {
+    for (const time of ["00:00", "09:07", "23:59"]) {
+      const input = { date: "2027-01-05", time };
+      expect(accessEndFields(accessEndIso(input))).toEqual(input);
+    }
+  });
+
+  it("срок на три часа переходит на следующий день", () => {
+    expect(accessAfterHours(3, new Date(2026, 11, 31, 22, 15))).toEqual({ date: "2027-01-01", time: "01:15" });
+  });
+});
+
 describe("buildInviteText", () => {
   it("собирает приглашение с адресом входа, почтой и паролем без адреса админки", () => {
     const text = buildInviteText({
@@ -61,7 +81,7 @@ describe("buildInviteText", () => {
     expect(text).toContain("Почта: client@example.com");
     expect(text).toContain("Пароль: secret-password-12");
     expect(text).toMatch(/Кредиты: 2\s500/);
-    expect(text).toContain(`Доступ до: ${formatDay(iso)}`);
+    expect(text).toContain(`Доступ до: ${formatDate(iso)} (${accessZone(iso)})`);
   });
 
   it("не добавляет строку кредитов при 0", () => {

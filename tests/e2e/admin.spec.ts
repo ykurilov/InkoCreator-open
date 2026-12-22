@@ -13,25 +13,29 @@ test("админ создаёт клиента, начисляет кредит�
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("Почта нового клиента").fill(guestEmail.toUpperCase());
   await dialog.getByLabel("Пароль", { exact: true }).fill("пароль-клиента");
+  await dialog.getByLabel("Валюта клиента").selectOption("USD");
+  await expect(dialog.getByLabel("Кредитов за 1")).toHaveValue("42500");
   await dialog.getByRole("button", { name: "Создать" }).click();
   await expect(dialog.getByTestId("admin-client-created")).toContainText("пароль-клиента");
   await dialog.getByRole("button", { name: "Открыть карточку клиента" }).click();
 
   const details = page.getByTestId("admin-user-details");
   await expect(details).toContainText(guestEmail);
+  await expect(details.getByTestId("admin-client-profile").getByLabel("Кредитов за 1")).toHaveValue("42500");
   await expect(details).toContainText("Активен");
 
-  await details.getByLabel("Сколько кредитов").fill("1000");
+  await details.getByLabel("Сколько кредитов").fill("6 000 000");
   await details.getByLabel("Причина").fill("на пробу");
   await details.getByRole("button", { name: "Начислить" }).click();
 
   const operation = details.getByTestId("admin-operation-row").first();
   await expect(operation).toContainText("Начисление");
-  await expect(operation).toContainText(/\+1\s000/);
+  await expect(operation).toContainText(/\+6\s000\s000/);
   await expect(operation).toContainText("на пробу");
+  await expect(details.getByRole("radio", { name: "ElevenLabs" })).toHaveCount(0);
   await page.getByTestId("admin-clients-back").click();
   const row = page.getByTestId("admin-user-row").filter({ hasText: guestEmail });
-  await expect(row).toContainText(/1\s000/);
+  await expect(row).toContainText(/6\s000\s000/);
   // Таблица во всю ширину: в узкой колонке настроек почта ломалась по букве, и строка вырастала в разы.
   expect((await row.boundingBox())!.height).toBeLessThan(80);
 });
@@ -47,6 +51,8 @@ test("телефон: начисление видно с суммой и бал�
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("Почта нового клиента").fill(guestEmail);
   await dialog.getByLabel("Пароль", { exact: true }).fill("пароль-клиента");
+  await dialog.getByLabel("Валюта клиента").selectOption("USD");
+  await expect(dialog.getByLabel("Кредитов за 1")).toHaveValue("42500");
   await dialog.getByRole("button", { name: "Создать" }).click();
   await dialog.getByRole("button", { name: "Открыть карточку клиента" }).click();
 
@@ -81,4 +87,13 @@ test("телефон: начисление видно с суммой и бал�
   await expect(row).toContainText(/1\s000/);
   expect(await horizontalOverflow()).toEqual([]);
   await page.screenshot({ path: "test-results/shots/inko-admin-clients-phone.png", fullPage: true });
+});
+
+test("цены в кредитах ElevenLabs без наценки", async ({ page }) => {
+  await page.request.post("/api/test/login", { data: { email: `rates-${crypto.randomUUID()}@test.local`, role: "admin" } });
+  await page.goto("/admin/prices");
+  await expect(page.getByTestId("admin-el-prices")).toBeVisible();
+  await expect(page.getByText("Общая наценка")).toHaveCount(0);
+  await page.getByLabel("Поиск модели").fill("Seedance 2.5");
+  await expect(page.getByTestId("admin-el-prices")).toContainText(/1\s303 кр/);
 });

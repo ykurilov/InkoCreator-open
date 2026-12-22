@@ -52,6 +52,8 @@ export type GenerationParamsInput = {
 export type PublicCatalog = {
   priceVersion: string;
   markup: number;
+  creditScale?: number;
+  creditCurrency?: "RUB" | "USD" | "EUR" | null;
   models: PublicModel[];
   priceTable: PriceTable;
 };

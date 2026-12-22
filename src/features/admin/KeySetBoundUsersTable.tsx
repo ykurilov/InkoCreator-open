@@ -11,7 +11,7 @@ import { ApiRequestError } from "@/lib/api";
 import { adminKeys, listUsers, updateKeySet, updateUser } from "./admin-api";
 import { ErrorBanner, QueryLoadError, useAdminRefresh } from "./admin-ui";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { formatCredits, formatDay } from "./format";
+import { formatCredits, formatDate, formatDay } from "./format";
 import { patchKeySetInCache } from "./mcp-status";
 import { useKeySets } from "./queries";
 import { SplitCreditsDialog } from "./SplitCreditsDialog";
@@ -175,7 +175,7 @@ export function KeySetBoundUsersTable({ keySet }: { keySet: AdminKeySet }) {
                       )}
                     </TableCell>
                     <TableCell>
-                      <div>{user.accessUntil ? formatDay(user.accessUntil) : "Бессрочно"}</div>
+                      <div>{user.accessUntil ? formatDate(user.accessUntil) : "Бессрочно"}</div>
                       {accessBadge && <div className="mt-1"><Chip tone={accessBadge.tone}>{accessBadge.label}</Chip></div>}
                     </TableCell>
                     {!keySet.archived && (

@@ -9,7 +9,7 @@ import { createTestKeySet } from "../helpers/key-sets";
 import { loginAs } from "../helpers/session";
 import { useTestDatabase } from "./setup/db";
 
-// Этап 4: клиент создаётся одним запросом (набор, наценка, срок, стартовые кредиты), админ списывает кредиты,
+// Этап 4: клиент создаётся одним запросом (набор, валюта, срок, стартовые кредиты), админ списывает кредиты,
 // а открытые вкладки клиента узнают, что каталог и цены изменились.
 
 const testDb = useTestDatabase();
@@ -30,7 +30,7 @@ async function asAdmin() {
 const future = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString();
 
 describe("POST /api/admin/users — всё сразу", () => {
-  it("набор, наценка, срок доступа и стартовые кредиты со сроком — в одном запросе", async () => {
+  it("набор, валюта, срок доступа и стартовые кредиты со сроком — в одном запросе", async () => {
     const { db, send, session } = await asAdmin();
     const keySetId = await createTestKeySet(db, { name: "Для нового клиента" });
     const accessUntil = future(30);
@@ -42,7 +42,7 @@ describe("POST /api/admin/users — всё сразу", () => {
       password: "длинный-пароль",
       name: "Анна",
       keySetId,
-      priceMarkup: 1.5,
+      creditCurrency: "RUB", creditScale: 0.002,
       accessUntil,
       grant: { amount: 100000, reason: null, expiresAt, clientId: newId() },
     });
@@ -53,7 +53,7 @@ describe("POST /api/admin/users — всё сразу", () => {
       email,
       name: "Анна",
       keySetId,
-      priceMarkup: 1.5,
+      creditCurrency: "RUB", creditScale: 0.002,
       accessUntil,
       balance: 100000,
       expiring: { amount: 100000, expiresAt },
@@ -258,7 +258,7 @@ describe("событие «каталог изменился»", () => {
   }
   const catalogEvents = (events: AppEvent[]) => events.filter((event) => event.type === "catalog");
 
-  it("смена набора или наценки клиента — событие ему, а не соседу", async () => {
+  it("смена набора или валюты клиента — событие ему, а не соседу", async () => {
     const { db, deps, send } = await asAdmin();
     const target = (await loginAs(db)).user;
     const neighbour = (await loginAs(db)).user;
@@ -267,7 +267,7 @@ describe("событие «каталог изменился»", () => {
     const keySetId = await createTestKeySet(db, { name: "Другой набор" });
 
     await send("PATCH", `/api/admin/users/${target.id}`, { keySetId });
-    await send("PATCH", `/api/admin/users/${target.id}`, { priceMarkup: 2 });
+    await send("PATCH", `/api/admin/users/${target.id}`, { creditCurrency: "EUR", creditScale: 0.01 });
 
     expect(catalogEvents(targetEvents)).toHaveLength(2);
     expect(catalogEvents(neighbourEvents)).toHaveLength(0);
@@ -295,15 +295,15 @@ describe("событие «каталог изменился»", () => {
     expect(events.map((list) => catalogEvents(list).length)).toEqual([1, 1, 0]);
   });
 
-  it("курс, наценка и правки цен — событие всем клиентам", async () => {
+  it("правки цен — событие всем клиентам", async () => {
     const { db, deps, send } = await asAdmin();
     const first = (await loginAs(db)).user;
     const second = (await loginAs(db)).user;
     const events = [listen(deps, first.id), listen(deps, second.id)];
 
-    await send("PATCH", "/api/admin/pricing", { priceMarkup: 1.3 });
+
     await send("PUT", "/api/admin/pricing/elevenlabs", {});
 
-    expect(events.map((list) => catalogEvents(list).length)).toEqual([2, 2]);
+    expect(events.map((list) => catalogEvents(list).length)).toEqual([1, 1]);
   });
 });

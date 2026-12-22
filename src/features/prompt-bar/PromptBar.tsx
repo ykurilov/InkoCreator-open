@@ -9,7 +9,7 @@ import { Link } from "wouter";
 import { AUTO_ASPECT, aspectLabel, autoResolutions, qualityResolutionIssue, type PublicCatalog, type PublicModel } from "@shared/catalog-core";
 import type { ModelKind } from "@shared/model-sets";
 import type { VideoModel } from "@shared/video-types";
-import { Credits, formatCredits } from "@/app/BalanceChip";
+import { Credits, formatCredits, useCreditScale } from "@/app/BalanceChip";
 import { tip } from "@/app/TipLayer";
 import { preloadSending } from "@/features/feed/sending-store";
 import { LazyModelPickerBody, preloadModelPicker } from "@/features/model-sets/lazy";
@@ -156,8 +156,9 @@ function videoControls(state: PromptState, catalog: StudioCatalog): Controls | n
 }
 
 function RunMath({ count, cost }: { count: number; cost: number | null }) {
+  const scale = useCreditScale();
   if (cost === null || !Number.isInteger(cost / count)) return null;
-  return <span className="run-math" data-testid="run-variants">{count} × {formatCredits(cost / count)} = <Credits value={cost} size={12} /></span>;
+  return <span className="run-math" data-testid="run-variants">{count} × {formatCredits(cost / count, scale)} = <Credits value={cost} size={12} /></span>;
 }
 
 const prepareLaunchChunks = () => { preloadModelPicker(); preloadSending(); };
@@ -206,7 +207,7 @@ export function PromptBar() {
     mentionIssue: promptIssueOf(state, catalog),
     referencesBlocked: controls.blocked,
     enough: cost !== null && balance >= cost,
-    creditsText: mobile ? `Не хватает кредитов: на счёте ${formatCredits(balance)}` : "Не хватает кредитов",
+    creditsText: mobile ? `Не хватает кредитов: на счёте ${formatCredits(balance, catalog)}` : "Не хватает кредитов",
     promptMissing: controls.promptRequired && state.prompt.trim().length === 0,
     uploading: uploading ? controls.uploadsLabel : null,
   });

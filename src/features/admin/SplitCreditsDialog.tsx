@@ -1,35 +1,23 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
-import { Banner, Button, Chip, Dialog, SegmentedControl, TextField } from "@ykurilov/ds-react";
+import { Banner, Button, Chip, Dialog, TextField } from "@ykurilov/ds-react";
+import { MAX_SPLIT_CREDITS } from "@shared/api/common";
 import type { AdminKeySet, SplitCreditsResponse } from "@shared/api/key-sets";
-import { studioCreditsOf } from "@shared/price-calc";
 import { ApiRequestError } from "@/lib/api";
 import { adminKeys, splitKeySetCredits } from "./admin-api";
 import { parseIntRange, tabStorage } from "./admin-ui";
-import { endOfDay, formatCredits, formatMarkup } from "./format";
+import { endOfDay, formatCredits } from "./format";
 import {
   dateInputAfterDays, dateInputEndOfMonth, patchKeySetInCache, sameUserIdOrder, splitCreditsPair,
 } from "./mcp-status";
-import { usePricing } from "./queries";
 import { splitAttempts } from "./split-attempt";
 
 const MIN_SPLIT_CREDITS = 2;
-const MAX_SPLIT_CREDITS = 2_000_000;
-const MAX_EL_INPUT_CREDITS = 200_000_000;
 const CONFLICT_FALLBACK_MESSAGE =
   "Состав привязанных клиентов изменился или операция устарела. Список обновлён — проверьте получателей и попробуйте ещё раз.";
 
-type InputUnit = "studio" | "elevenlabs";
-
-const unitOptions: { value: InputUnit; label: string }[] = [
-  { value: "studio", label: "В кредитах студии" },
-  { value: "elevenlabs", label: "В кредитах ElevenLabs" },
-];
-
 export function SplitCreditsDialog({ keySet, onClose, onCompleted }: { keySet: AdminKeySet; onClose(): void; onCompleted(response: SplitCreditsResponse): void }) {
   const queryClient = useQueryClient();
-  const pricingQuery = usePricing();
-  const [unit, setUnit] = useState<InputUnit>("studio");
   const [totalText, setTotalText] = useState("");
   const [expiryDate, setExpiryDate] = useState("");
   const [reason, setReason] = useState("");
@@ -41,20 +29,7 @@ export function SplitCreditsDialog({ keySet, onClose, onCompleted }: { keySet: A
   const currentPairIds = members.map((u) => u.id);
   const pairChanged = !sameUserIdOrder(acceptedPairIds, currentPairIds);
 
-  const globalMarkup = pricingQuery.data?.priceMarkup ?? null;
-  const parsedElCredits = unit === "elevenlabs" ? parseIntRange(totalText, 1, MAX_EL_INPUT_CREDITS) : null;
-  const convertedStudioCredits =
-    unit === "elevenlabs" && parsedElCredits !== null && globalMarkup !== null
-      ? studioCreditsOf(parsedElCredits, globalMarkup)
-      : null;
-
-  const totalCredits =
-    unit === "studio"
-      ? parseIntRange(totalText, MIN_SPLIT_CREDITS, MAX_SPLIT_CREDITS)
-      : convertedStudioCredits !== null && convertedStudioCredits >= MIN_SPLIT_CREDITS && convertedStudioCredits <= MAX_SPLIT_CREDITS
-        ? convertedStudioCredits
-        : null;
-
+  const totalCredits = parseIntRange(totalText, MIN_SPLIT_CREDITS, MAX_SPLIT_CREDITS);
   const previewAmounts = totalCredits !== null ? splitCreditsPair(totalCredits) : null;
   const isOddSplit = totalCredits !== null && totalCredits % 2 === 1;
 
@@ -99,11 +74,6 @@ export function SplitCreditsDialog({ keySet, onClose, onCompleted }: { keySet: A
 
   const amountError = (() => {
     if (!showErrors || totalCredits !== null) return undefined;
-    if (unit === "elevenlabs") {
-      if (globalMarkup === null) return "Не удалось загрузить общую наценку для пересчёта";
-      if (parsedElCredits === null) return `Введите целое число кредитов ElevenLabs от 1 до ${formatCredits(MAX_EL_INPUT_CREDITS)}`;
-      return `После пересчёта должно получиться от ${formatCredits(MIN_SPLIT_CREDITS)} до ${formatCredits(MAX_SPLIT_CREDITS)} кр. студии`;
-    }
     return `Целое число от ${formatCredits(MIN_SPLIT_CREDITS)} до ${formatCredits(MAX_SPLIT_CREDITS)}`;
   })();
 
@@ -128,46 +98,23 @@ export function SplitCreditsDialog({ keySet, onClose, onCompleted }: { keySet: A
           type="submit"
           form="split-credits-form"
           loading={submitMutation.isPending}
-          disabled={members.length !== 2 || pairChanged || (unit === "elevenlabs" && globalMarkup === null)}
+          disabled={members.length !== 2 || pairChanged}
         >
           Начислить обоим
         </Button>
       </>
     }>
       <form id="split-credits-form" className="flex flex-col gap-3" onSubmit={handleSubmit} noValidate data-testid="split-credits-form">
-        <SegmentedControl
-          aria-label="В каких единицах указать сумму"
-          options={unitOptions}
-          value={unit}
-          onValueChange={(next) => { setUnit(next === "elevenlabs" ? "elevenlabs" : "studio"); setShowErrors(false); }}
-        />
-
         <TextField
-          label={unit === "studio" ? "Сколько кредитов студии добавить на двоих" : "Сколько кредитов ElevenLabs добавить на двоих"}
+          label="Сколько кредитов студии добавить на двоих"
           inputMode="numeric"
-          placeholder={unit === "studio" ? "Например, 10000" : "Например, 100000"}
+          placeholder="Например, 10000"
           hint="Кредиты добавляются поверх текущего баланса каждого клиента и делятся поровну (не задают потолок)"
           value={totalText}
           onChange={(e) => setTotalText(e.target.value)}
           error={amountError}
           data-autofocus
         />
-
-        {unit === "elevenlabs" && (
-          <div className="rounded border border-[var(--yk-border)] bg-[var(--yk-surface-2)] px-3 py-2 text-xs text-[var(--yk-muted)]" data-testid="split-credits-el-conversion">
-            {pricingQuery.isPending ? (
-              "Загружаем общую наценку…"
-            ) : globalMarkup === null ? (
-              "Не удалось загрузить общую наценку — переключитесь на «В кредитах студии» или попробуйте позже."
-            ) : parsedElCredits !== null && convertedStudioCredits !== null ? (
-              <span>
-                Пересчёт: <strong className="text-[var(--yk-ink)]">{formatCredits(parsedElCredits)} кр. ElevenLabs × 0,1 × {formatMarkup(globalMarkup)} = {formatCredits(convertedStudioCredits)} кр. студии</strong>
-              </span>
-            ) : (
-              <span>Формула: кредиты ElevenLabs × 0,1 × общая наценка ({formatMarkup(globalMarkup)})</span>
-            )}
-          </div>
-        )}
 
         {pairChanged && (
           <Banner tone="danger" title="Состав клиентов набора изменился" data-testid="split-credits-pair-changed">

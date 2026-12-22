@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { nullishIsoDate, nullishTrimmed } from "./common.ts";
+import { MAX_SPLIT_CREDITS, nullishIsoDate, nullishTrimmed } from "./common.ts";
 
 // Адреса «Админ → Ключи и цены» (только ElevenLabs MCP). Только для роли admin.
 
@@ -101,7 +101,7 @@ export type AntidebotMcpStatusResponse = {
 export type AntidebotMcpDisconnectResponse = { disconnected: boolean; keySet: AdminKeySet };
 
 export const splitCreditsBodySchema = z.object({
-  totalCredits: z.number().int().min(2, "Минимум 2 кредита").max(2_000_000),
+  totalCredits: z.number().int().min(2, "Минимум 2 кредита").max(MAX_SPLIT_CREDITS),
   expiresAt: nullishIsoDate(),
   reason: nullishTrimmed(500),
   clientId: z.string().trim().min(1, "Нужен идентификатор операции").max(200),
@@ -113,7 +113,7 @@ export type SplitCreditsResponse = { keySet: AdminKeySet; grants: SplitCreditsGr
 export type DeleteKeySetResponse = { deleted: boolean; archived: boolean };
 export type KeyCheckResponse = { ok: boolean; problems: { provider: "elevenlabs"; message: string }[] };
 
-const markupField = z.number().min(0.01).max(100);
+const markupField = z.number().refine((v) => v === 1, "Наценка отключена");
 export const updatePricingBodySchema = z.object({ priceMarkup: markupField });
 export type UpdatePricingBody = z.input<typeof updatePricingBodySchema>;
 export type AdminPricing = { priceMarkup: number };

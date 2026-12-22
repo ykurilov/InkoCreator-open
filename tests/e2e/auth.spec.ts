@@ -15,7 +15,12 @@ test("админ создаёт клиента → клиент входит и 
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("Почта нового клиента").fill(clientEmail);
   await dialog.getByLabel("Пароль", { exact: true }).fill(clientPassword);
-  await dialog.getByText("Дополнительно (имя, своя наценка)").click();
+  await dialog.getByRole("radio", { name: "Рубли ₽" }).click();
+  await dialog.getByLabel("Сумма, ₽").fill("100");
+  await dialog.getByLabel("Валюта клиента").selectOption({ label: "Кредиты" });
+  await expect(dialog.getByLabel("Кредитов за 1")).toHaveCount(0);
+  await expect(dialog.getByLabel("Сколько кредитов студии")).toHaveValue("");
+  await dialog.getByLabel("Сколько кредитов студии").fill("1000");
   await dialog.getByLabel("Имя").fill("Клиент");
   // Набор ключей выбирается тут же, в окне создания (раньше его привязывали отдельным запросом).
   await dialog.getByLabel("Набор ключей").selectOption({ label: "Тестовый набор (подделка) (MCP)" });
@@ -23,6 +28,8 @@ test("админ создаёт клиента → клиент входит и 
   await dialog.getByRole("button", { name: "Открыть карточку клиента" }).click();
   const details = page.getByTestId("admin-user-details");
   await expect(details).toContainText(clientEmail);
+  await expect(details.getByLabel("Валюта клиента")).toHaveValue("");
+  await expect(details).toContainText(/1\s000/);
   await details.getByLabel("Сколько кредитов").fill("100000");
   await details.getByRole("button", { name: "Начислить" }).click();
   await expect(details.getByTestId("admin-operation-row").first()).toContainText("Начисление");
@@ -40,6 +47,7 @@ test("админ создаёт клиента → клиент входит и 
   await client.getByRole("button", { name: "Войти" }).click();
   await expect(client.getByTestId("app-shell")).toBeVisible();
 
+  await expect(client.getByTestId("balance")).toContainText(/101\s000/);
   await client.getByLabel("Промпт").fill("Маяк в тумане");
   await client.getByTestId("run-button").click();
   await expect(client.getByTestId("card-ready").first()).toBeVisible({ timeout: 15_000 });

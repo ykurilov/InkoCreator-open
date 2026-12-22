@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Banner,
   Button,
@@ -18,14 +18,12 @@ import {
 } from "@ykurilov/ds-react";
 import { ELEVENLABS_PRICES } from "@shared/elevenlabs-prices";
 import { normalizeSearch } from "@shared/model-search";
-import { studioCreditsOf } from "@shared/price-calc";
-import type { AdminPricing as Pricing, ElevenLabsPricingResponse } from "@shared/api/key-sets";
+import type { ElevenLabsPricingResponse } from "@shared/api/key-sets";
 import type { VideoModel, VideoRate } from "@shared/video-types";
-import { adminKeys, loadElevenLabsPricing, loadPricing, saveElevenLabsOverrides, savePricing } from "./admin-api";
+import { adminKeys, loadElevenLabsPricing, saveElevenLabsOverrides } from "./admin-api";
 import { ErrorBanner, QueryLoadError } from "./admin-ui";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { formatCredits, formatMarkup } from "./format";
-import { MARKUP_RANGE_ERROR, markupText, parseMarkup } from "./markup";
+import { formatCredits } from "./format";
 import {
   calculateVideoOrderPrice,
   cellsOf,
@@ -33,26 +31,21 @@ import {
   modelMinClientPrice,
   summarizeDraftChanges,
   syncElevenLabsDraft,
-  syncRateDraft,
   videoSampleDurations,
-  type ElevenLabsEffective,
   type PriceCell,
-  type RateDraft,
 } from "./pricing-draft";
 
 export function AdminPricing() {
-  const pricing = useQuery({ queryKey: adminKeys.pricing, queryFn: loadPricing });
   const prices = useQuery({ queryKey: adminKeys.elevenLabsPricing, queryFn: loadElevenLabsPricing });
 
-  if (!pricing.data || !prices.data) {
-    if (pricing.isPending || prices.isPending) return <Skeleton label="Загружаем цены" />;
+  if (!prices.data) {
+    if (prices.isPending) return <Skeleton label="Загружаем цены" />;
     return (
       <QueryLoadError
         title="Цены не загрузились"
-        message={(pricing.error ?? prices.error)?.message}
-        loading={pricing.isFetching || prices.isFetching}
+        message={(prices.error)?.message}
+        loading={prices.isFetching}
         onRetry={() => {
-          void pricing.refetch();
           void prices.refetch();
         }}
       />
@@ -61,12 +54,10 @@ export function AdminPricing() {
 
   return (
     <AdminPricingContent
-      pricing={pricing.data}
       prices={prices.data}
-      refetchError={pricing.error ?? prices.error}
-      refetching={pricing.isFetching || prices.isFetching}
+      refetchError={prices.error}
+      refetching={prices.isFetching}
       onRetry={() => {
-        void pricing.refetch();
         void prices.refetch();
       }}
     />
@@ -74,26 +65,16 @@ export function AdminPricing() {
 }
 
 function AdminPricingContent({
-  pricing,
   prices,
   refetchError,
   refetching,
   onRetry,
 }: {
-  pricing: Pricing;
   prices: ElevenLabsPricingResponse;
   refetchError: Error | null;
   refetching: boolean;
   onRetry: () => void;
 }) {
-  const [rateDraft, setRateDraft] = useState<RateDraft>(() => ({ markupInput: markupText(pricing.priceMarkup), synced: pricing }));
-
-  useEffect(() => setRateDraft((cur) => syncRateDraft(cur, pricing)), [pricing]);
-
-  const parsedMarkup = parseMarkup(rateDraft.markupInput);
-  const savedMarkup = pricing.priceMarkup;
-  const previewMarkup = parsedMarkup.ok && parsedMarkup.value !== null ? parsedMarkup.value : savedMarkup;
-
   return (
     <>
       <h1 className="m-0 text-xl font-semibold">Цены</h1>
@@ -105,172 +86,8 @@ function AdminPricingContent({
           </Button>
         </Banner>
       )}
-      <RateForm
-        pricing={pricing}
-        effective={prices.effective}
-        draft={rateDraft}
-        onDraftChange={setRateDraft}
-        savedMarkup={savedMarkup}
-        previewMarkup={previewMarkup}
-      />
-      <ElevenLabsPrices data={prices} savedMarkup={savedMarkup} previewMarkup={previewMarkup} />
+      <ElevenLabsPrices data={prices} />
     </>
-  );
-}
-
-type PreviewSample = {
-  id: string;
-  label: string;
-  nowCredits: number;
-  nextCredits: number;
-};
-
-function buildPopularSamples(effective: ElevenLabsEffective, savedMarkup: number, previewMarkup: number): PreviewSample[] {
-  const modelMap = getElModelMap();
-  const samples: PreviewSample[] = [];
-
-  const nb2 = effective.images["gemini-3.1-flash-image"]?.credits.standard?.["1K"]?.["*"];
-  if (nb2 !== undefined) {
-    samples.push({
-      id: "nb2",
-      label: `${modelMap.get("gemini-3.1-flash-image")?.name ?? "Nano Banana 2"} (1K)`,
-      nowCredits: studioCreditsOf(nb2, savedMarkup),
-      nextCredits: studioCreditsOf(nb2, previewMarkup),
-    });
-  }
-
-  const gpt25 = effective.images["gpt-image-2.5-sunburst"]?.credits.medium?.["1K"]?.["*"];
-  if (gpt25 !== undefined) {
-    samples.push({
-      id: "gpt25",
-      label: `${modelMap.get("gpt-image-2.5-sunburst")?.name ?? "GPT Image 2.5 Sunburst"} (Обычное · 1K)`,
-      nowCredits: studioCreditsOf(gpt25, savedMarkup),
-      nextCredits: studioCreditsOf(gpt25, previewMarkup),
-    });
-  }
-
-  const veoInfo = modelMap.get("veo-3.1-fast-generate-001");
-  const veoRates = effective.videos["veo-3.1-fast-generate-001"];
-  if (veoInfo?.videoModel && veoRates && veoRates.length > 0) {
-    const nowCredits = calculateVideoOrderPrice(veoInfo.videoModel, veoRates, 0, 8, savedMarkup);
-    const nextCredits = calculateVideoOrderPrice(veoInfo.videoModel, veoRates, 0, 8, previewMarkup);
-    if (nowCredits !== null && nextCredits !== null) {
-      samples.push({
-        id: "veo",
-        label: `${veoInfo.name} (${veoRates[0]!.resolution} · 8 с)`,
-        nowCredits,
-        nextCredits,
-      });
-    }
-  }
-
-  return samples;
-}
-
-function RateForm({
-  pricing,
-  effective,
-  draft,
-  onDraftChange,
-  savedMarkup,
-  previewMarkup,
-}: {
-  pricing: Pricing;
-  effective: ElevenLabsEffective;
-  draft: RateDraft;
-  onDraftChange: (updater: RateDraft | ((cur: RateDraft) => RateDraft)) => void;
-  savedMarkup: number;
-  previewMarkup: number;
-}) {
-  const queryClient = useQueryClient();
-  const [saved, setSaved] = useState(false);
-
-  const { markupInput } = draft;
-  const markup = parseMarkup(markupInput);
-  const markupValid = markup.ok && markup.value !== null;
-
-  const save = useMutation({
-    mutationFn: () => savePricing({ priceMarkup: markup.ok && markup.value !== null ? markup.value : pricing.priceMarkup }),
-    onSuccess: (next) => {
-      onDraftChange({ markupInput: markupText(next.priceMarkup), synced: next });
-      queryClient.setQueryData(adminKeys.pricing, next);
-      setSaved(true);
-    },
-  });
-  const changed = markupValid && markup.ok && markup.value !== pricing.priceMarkup;
-  const previewDiffers = previewMarkup !== savedMarkup;
-  const samples = useMemo(() => buildPopularSamples(effective, savedMarkup, previewMarkup), [effective, savedMarkup, previewMarkup]);
-
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    setSaved(false);
-    if (!changed || save.isPending) return;
-    save.mutate();
-  };
-
-  return (
-    <form className="flex max-w-2xl flex-col gap-3" onSubmit={submit} aria-label="Общая наценка" data-testid="admin-pricing-form">
-      <h2 className="m-0 text-base font-semibold">Общая наценка</h2>
-      <TextField
-        label="Общая наценка"
-        inputMode="decimal"
-        hint="Цена в студии = кредиты ElevenLabs × 0,1 × наценка (при наценке 1: 10 кредитов ElevenLabs = 1 кредит студии)"
-        value={markupInput}
-        onChange={(e) => {
-          setSaved(false);
-          onDraftChange((c) => ({ ...c, markupInput: e.target.value }));
-        }}
-        error={!markup.ok ? markup.error : markup.value === null ? MARKUP_RANGE_ERROR : undefined}
-      />
-      <p className="m-0 text-xs text-[var(--yk-muted)]">
-        Общая наценка действует для всех клиентов, у которых не задана персональная наценка.
-      </p>
-
-      {samples.length > 0 && (
-        <div
-          className="rounded-lg border border-[var(--yk-border)] bg-[var(--yk-surface-2)] p-3 text-sm"
-          data-testid="admin-pricing-preview"
-        >
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-[var(--yk-muted)]">
-            <span>Ориентир по популярным моделям</span>
-            <span>
-              Сейчас: {formatMarkup(savedMarkup)}
-              {previewDiffers ? ` → Станет: ${formatMarkup(previewMarkup)}` : ""}
-            </span>
-          </div>
-          <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
-            {samples.map((sample) => (
-              <li key={sample.id} className="flex flex-wrap items-baseline justify-between gap-2">
-                <span className="text-[var(--yk-text)]">{sample.label}</span>
-                <span className="tabular-nums">
-                  {previewDiffers ? (
-                    <>
-                      <span className="text-[var(--yk-muted)]">{formatCredits(sample.nowCredits)} кр.</span>
-                      {" → "}
-                      <strong className="font-semibold text-[var(--yk-text)]">{formatCredits(sample.nextCredits)} кр.</strong>
-                    </>
-                  ) : (
-                    <span className="font-medium text-[var(--yk-text)]">{formatCredits(sample.nowCredits)} кр.</span>
-                  )}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-
-      <div>
-        <Button type="submit" variant="primary" loading={save.isPending} disabled={!changed}>
-          Сохранить
-        </Button>
-      </div>
-      <ErrorBanner error={save.error} />
-      {saved && !save.error && (
-        <Banner role="status" data-testid="admin-pricing-saved">
-          Сохранено. Открытые вкладки клиентов обновят цены сами
-        </Banner>
-      )}
-    </form>
   );
 }
 
@@ -289,13 +106,9 @@ type StatusFilter = "all" | "custom" | "unsaved" | "invalid";
 function VideoOrderPreview({
   videoModel,
   rates,
-  savedMarkup,
-  previewMarkup,
 }: {
   videoModel: VideoModel;
   rates: readonly VideoRate[];
-  savedMarkup: number;
-  previewMarkup: number;
 }) {
   const durations = useMemo(() => videoSampleDurations(videoModel.duration), [videoModel.duration]);
   const [duration, setDuration] = useState<number>(() => durations[Math.min(1, durations.length - 1)] ?? durations[0] ?? 5);
@@ -304,11 +117,9 @@ function VideoOrderPreview({
   const safeRateIndex = rateIndex < rates.length ? rateIndex : 0;
   const activeDuration = durations.includes(duration) ? duration : durations[0] ?? 5;
   const activeRate = rates[safeRateIndex];
-  const previewPrice = calculateVideoOrderPrice(videoModel, rates, safeRateIndex, activeDuration, previewMarkup);
-  const savedPrice = calculateVideoOrderPrice(videoModel, rates, safeRateIndex, activeDuration, savedMarkup);
-  const previewDiffers = previewMarkup !== savedMarkup;
+  const savedPrice = calculateVideoOrderPrice(videoModel, rates, safeRateIndex, activeDuration, 1);
 
-  if (!activeRate || previewPrice === null || savedPrice === null) return null;
+  if (!activeRate || savedPrice === null) return null;
 
   const rateLabel = (r: VideoRate) => `${r.resolution}${r.sound === null ? "" : r.sound ? " со звуком" : " без звука"}`;
 
@@ -355,16 +166,7 @@ function VideoOrderPreview({
         </div>
       </div>
       <div className="tabular-nums text-sm">
-        {previewDiffers ? (
-          <>
-            <strong className="font-semibold text-[var(--yk-text)]">
-              при {formatMarkup(previewMarkup)}: {formatCredits(previewPrice)} кр.
-            </strong>{" "}
-            <span className="text-xs text-[var(--yk-muted)]">(сейчас {formatCredits(savedPrice)} кр.)</span>
-          </>
-        ) : (
-          <strong className="font-semibold text-[var(--yk-text)]">{formatCredits(savedPrice)} кр.</strong>
-        )}
+        <strong className="font-semibold text-[var(--yk-text)]">{formatCredits(savedPrice)} кр.</strong>
       </div>
     </div>
   );
@@ -372,12 +174,8 @@ function VideoOrderPreview({
 
 function ElevenLabsPrices({
   data,
-  savedMarkup,
-  previewMarkup,
 }: {
   data: ElevenLabsPricingResponse;
-  savedMarkup: number;
-  previewMarkup: number;
 }) {
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState(() => ({
@@ -514,23 +312,7 @@ function ElevenLabsPrices({
   }, [models, kindFilter, statusFilter, search, summary]);
 
   const hasOverrides = Object.keys(data.overrides.images ?? {}).length + Object.keys(data.overrides.videos ?? {}).length > 0;
-  const previewDiffers = previewMarkup !== savedMarkup;
   const hasActiveFilter = search.trim() !== "" || kindFilter !== "all" || statusFilter !== "all";
-
-  const renderClientPrice = (elCredits: number, isInvalid: boolean) => {
-    if (isInvalid) return "—";
-    const currentPrice = formatCredits(studioCreditsOf(elCredits, savedMarkup));
-    if (!previewDiffers) return `${currentPrice} кр.`;
-    const nextPrice = formatCredits(studioCreditsOf(elCredits, previewMarkup));
-    return (
-      <span className="inline-flex flex-col items-end">
-        <span className="font-medium text-[var(--yk-text)]">
-          при {formatMarkup(previewMarkup)}: {nextPrice} кр.
-        </span>
-        <span className="text-xs font-normal text-[var(--yk-muted)]">(сейчас {currentPrice} кр.)</span>
-      </span>
-    );
-  };
 
   const toggleStatusFilter = (next: Exclude<StatusFilter, "all">) => {
     setStatusFilter((cur) => (cur === next ? "all" : next));
@@ -547,8 +329,7 @@ function ElevenLabsPrices({
         )}
       </div>
       <p className="m-0 max-w-[70ch] text-sm text-[var(--yk-muted)]">
-        Слева — кредиты ElevenLabs. В столбце «Клиенту» — стоимость в кредитах студии при общей наценке{" "}
-        {formatMarkup(previewMarkup)} (10 кредитов ElevenLabs = 1 кредит студии при наценке 1). Правка заменяет встроенное число; «Сбросить» возвращает его.
+        Один кредит ElevenLabs равен одному кредиту студии. Для клиентов с валютой цены переводятся по курсу из их карточки.
       </p>
 
       <div className="flex flex-col gap-2.5" data-testid="admin-el-filters">
@@ -639,7 +420,7 @@ function ElevenLabsPrices({
           const isCustom = summary.customModels.has(elModel);
           const isUnsaved = summary.unsavedModels.has(elModel);
           const isInvalid = summary.invalidModels.has(elModel);
-          const minPrice = modelMinClientPrice(modelCells, working, previewMarkup);
+          const minPrice = modelMinClientPrice(modelCells, working, 1);
 
           return (
             <details key={elModel} open={isOpen} className="rounded border border-[var(--yk-border)]" data-testid="admin-el-model">
@@ -673,8 +454,6 @@ function ElevenLabsPrices({
                     <VideoOrderPreview
                       videoModel={videoModel}
                       rates={working.videos[elModel]!}
-                      savedMarkup={savedMarkup}
-                      previewMarkup={previewMarkup}
                     />
                   )}
 
@@ -685,7 +464,6 @@ function ElevenLabsPrices({
                           <TableHeaderCell>Вариант</TableHeaderCell>
                           <TableHeaderCell numeric>По умолчанию</TableHeaderCell>
                           <TableHeaderCell>Сейчас</TableHeaderCell>
-                          <TableHeaderCell numeric>Клиенту</TableHeaderCell>
                           <TableHeaderCell>
                             <span className="sr-only">Действие</span>
                           </TableHeaderCell>
@@ -715,7 +493,6 @@ function ElevenLabsPrices({
                                   />
                                 </div>
                               </TableCell>
-                              <TableCell numeric>{renderClientPrice(now, cellInvalid)}</TableCell>
                               <TableCell>
                                 {(base !== now || texts[cell.key] !== undefined) && (
                                   <Button type="button" variant="link" size="sm" onClick={() => resetCell(cell)}>
@@ -764,7 +541,6 @@ function ElevenLabsPrices({
                                 error={cellInvalid ? "Целое число больше нуля" : undefined}
                               />
                             </div>
-                            <div className="shrink-0 text-right text-sm tabular-nums">{renderClientPrice(now, cellInvalid)}</div>
                           </div>
                         </li>
                       );

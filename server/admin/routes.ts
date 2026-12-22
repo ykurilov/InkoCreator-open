@@ -48,7 +48,9 @@ function toAdminUser(row: UserRow, lots: LotsSummary = { burned: 0, expiring: 0,
     lastSeenAt: row.lastSeenAt?.toISOString() ?? null,
     createdAt: row.createdAt.toISOString(),
     keySetId: row.keySetId,
-    priceMarkup: row.priceMarkup,
+    priceMarkup: null,
+    creditScale: row.creditCurrency ? row.creditScale : null,
+    creditCurrency: row.creditCurrency,
   };
 }
 
@@ -107,13 +109,15 @@ export const routes: ModuleRoutes = (app, deps) => {
 
   app.patch("/api/admin/users/:id", async (c) => {
     const id = idParam(c);
-    const { access, name, accessUntil, keySetId, priceMarkup } = updateUserBodySchema.parse(await readJson(c));
+    const { access, name, accessUntil, keySetId, priceMarkup, creditScale, creditCurrency } = updateUserBodySchema.parse(await readJson(c));
     if (id === c.var.user.id && (access === "blocked" || accessUntil)) throw new HttpError(409, "conflict", "Себе закрыть доступ нельзя");
     const changes = {
       ...(access && { access }),
       ...(name !== undefined && { name }),
       ...(accessUntil !== undefined && { accessUntil }),
       ...(keySetId !== undefined && { keySetId }),
+      ...(creditCurrency !== undefined && { creditCurrency }),
+      ...(creditScale !== undefined && { creditScale }),
       ...(priceMarkup !== undefined && { priceMarkup }),
     };
     let updated: UserRow | undefined;
@@ -129,7 +133,7 @@ export const routes: ModuleRoutes = (app, deps) => {
       throw isForeignKeyViolation(error) ? keySetGone() : error;
     }
     if (!updated) throw notFound();
-    if (keySetId !== undefined || priceMarkup !== undefined) notifyCatalogChanged(deps, [id]);
+    if (keySetId !== undefined || priceMarkup !== undefined || creditScale !== undefined || creditCurrency !== undefined) notifyCatalogChanged(deps, [id]);
     if (access === "blocked") {
       invalidateViewerUser(deps, id);
       deps.bus.publish(id, { type: "signed-out", data: {} });

@@ -3,18 +3,21 @@ import { useState, type FormEvent } from "react";
 import { Link } from "wouter";
 import { Banner, Button, Card, Chip, SegmentedControl, Skeleton, Table, TableBody, TableCell, TableHead, TableHeaderCell, TableRow, TextField, useToast } from "@ykurilov/ds-react";
 import { MAX_GRANT, type AdminUser, type CreditOperationDto, type GrantResponse, type UpdateUserBody } from "@shared/api/admin";
+import { displayCredits, currencySymbol, moneyCredits, type Currency } from "@shared/credit-display";
+import { CurrencyFields, currencyNames, defaultCreditRate } from "./CurrencyFields";
 import { PASSWORD_MIN_LENGTH } from "@shared/password-rules";
 import { useSessionUser } from "@/app/session";
 import { ApiRequestError } from "@/lib/api";
 import { adminKeys, debitCredits, grantCredits, listOperations, setUserPassword, updateUser } from "./admin-api";
-import { DatePresets, ErrorBanner, KeySetSelect, PasswordActions, QueryLoadError, parseIntRange, tabStorage } from "./admin-ui";
+import { AccessEndFields, DatePresets, ErrorBanner, KeySetSelect, PasswordActions, QueryLoadError, parseIntRange, tabStorage } from "./admin-ui";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { CopyButton } from "./CopyButton";
 import { grantAttempts } from "./grant-attempt";
 import {
   buildInviteText,
   clientStatus,
-  dateInputValue,
+  accessEndFields,
+  accessEndIso,
   endOfDay,
   formatCredits,
   formatDate,
@@ -23,8 +26,8 @@ import {
   formatSignedCredits,
   operationLabels,
 } from "./format";
-import { markupText, parseMarkup } from "./markup";
-import { useKeySets, usePricing } from "./queries";
+import { creditRateText, parseCreditScale } from "./markup";
+import { useKeySets } from "./queries";
 
 export function UserDetails({ user }: { user: AdminUser }) {
   const queryClient = useQueryClient();
@@ -95,7 +98,8 @@ export function UserDetails({ user }: { user: AdminUser }) {
         <div className="flex flex-col gap-2 rounded-xl border border-[var(--yk-border)] bg-[var(--yk-surface-2)] p-4">
           <div className="flex flex-wrap items-baseline gap-2">
             <span className="text-2xl font-semibold tabular-nums">{formatCredits(user.balance)}</span>
-            <span className="text-sm text-[var(--yk-muted)]">кредитов</span>
+            <span className="text-sm text-[var(--yk-muted)]">кредитов студии</span>
+            {(user.creditCurrency || (user.creditScale && user.creditScale !== 1)) && <span className="text-sm">У клиента {displayCredits(user.balance, user)}{!user.creditCurrency && " кр."}</span>}
             {expiring && <span className="text-xs text-[var(--yk-muted)]">({expiring})</span>}
           </div>
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--yk-muted)]">
@@ -110,6 +114,9 @@ export function UserDetails({ user }: { user: AdminUser }) {
             <CreditsForm
               userId={user.id}
               userEmail={user.email}
+              key={`${user.id}:${user.creditCurrency}:${user.creditScale}`}
+              currency={user.creditCurrency ?? null}
+              creditScale={user.creditScale ?? 1}
               balance={user.balance}
               onChanged={(nextBalance) => refreshCredits(nextBalance)}
               onConflictRefresh={() => refreshCredits()}
@@ -171,18 +178,21 @@ export function UserDetails({ user }: { user: AdminUser }) {
 
 function ProfileForm({ user, onSaved }: { user: AdminUser; onSaved(saved: AdminUser): void }) {
   const keySets = useKeySets();
-  const pricing = usePricing();
   const toast = useToast();
   const [name, setName] = useState(user.name ?? "");
   const [keySetId, setKeySetId] = useState(user.keySetId ?? "");
-  const [markupInput, setMarkupInput] = useState(markupText(user.priceMarkup));
-  const markup = parseMarkup(markupInput);
+  const [currency, setCurrency] = useState<Currency | "">(user.creditCurrency ?? "");
+  const [scaleInput, setScaleInput] = useState(creditRateText(user.creditScale ?? null));
+  const savedScale = currency === user.creditCurrency ? user.creditScale : null;
+  const scale = parseCreditScale(scaleInput, savedScale);
+  const rateValid = !currency || (scale.ok && scale.value !== null);
   const save = useMutation({
     mutationFn: (changes: UpdateUserBody) => updateUser(user.id, changes),
     onSuccess: (saved) => {
       setName(saved.name ?? "");
       setKeySetId(saved.keySetId ?? "");
-      setMarkupInput(markupText(saved.priceMarkup));
+      setCurrency(saved.creditCurrency ?? "");
+      setScaleInput(creditRateText(saved.creditScale ?? null));
       onSaved(saved);
       toast.show({ message: "Изменения сохранены" });
     },
@@ -191,7 +201,9 @@ function ProfileForm({ user, onSaved }: { user: AdminUser; onSaved(saved: AdminU
   const changes: UpdateUserBody = {
     ...(name.trim() !== (user.name ?? "") && { name: name.trim() || null }),
     ...((keySetId || null) !== user.keySetId && { keySetId: keySetId || null }),
-    ...(markup.ok && markup.value !== user.priceMarkup && { priceMarkup: markup.value }),
+    ...(!currency && user.creditCurrency && { creditCurrency: null, creditScale: null }),
+    ...(currency && scale.ok && (currency !== user.creditCurrency || scale.value !== user.creditScale)
+      ? { creditCurrency: currency, creditScale: scale.value } : {}),
   };
   const changed = Object.keys(changes).length > 0;
   const options = (keySets.data ?? []).filter((s) => (s.enabled && !s.archived) || s.id === user.keySetId);
@@ -199,7 +211,7 @@ function ProfileForm({ user, onSaved }: { user: AdminUser; onSaved(saved: AdminU
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!changed || !markup.ok || save.isPending) return;
+    if (!changed || !rateValid || save.isPending) return;
     save.mutate(changes);
   };
 
@@ -226,17 +238,14 @@ function ProfileForm({ user, onSaved }: { user: AdminUser; onSaved(saved: AdminU
               : <>Ключи поставщиков, на которых работают генерации клиента. <Link href="/admin/keys">Наборы MCP</Link></>
         }
       />
-      <TextField
-        label="Наценка"
-        inputMode="decimal"
-        placeholder={pricing.data ? `Общая ×${pricing.data.priceMarkup}` : "Общая"}
-        hint="Пусто — общая наценка"
-        value={markupInput}
-        onChange={(e) => setMarkupInput(e.target.value)}
-        error={!markup.ok ? markup.error : undefined}
-      />
+      <CurrencyFields currency={currency} rate={scaleInput} savedScale={savedScale} showErrors balance={user.balance}
+        changeCurrency={(next) => {
+          setCurrency(next);
+          setScaleInput(next === user.creditCurrency ? creditRateText(user.creditScale ?? null) : defaultCreditRate(next));
+        }}
+        changeRate={setScaleInput} />
       <div>
-        <Button type="submit" variant="outline" size="sm" loading={save.isPending} disabled={!changed || !markup.ok}>Сохранить</Button>
+        <Button type="submit" variant="outline" size="sm" loading={save.isPending} disabled={!changed || !rateValid}>Сохранить</Button>
       </div>
       <ErrorBanner error={save.error} />
     </form>
@@ -245,26 +254,24 @@ function ProfileForm({ user, onSaved }: { user: AdminUser; onSaved(saved: AdminU
 
 function AccessUntilForm({ user, onSaved }: { user: AdminUser; onSaved(saved: AdminUser): void }) {
   const toast = useToast();
-  const savedDate = dateInputValue(user.accessUntil);
-  const [date, setDate] = useState(savedDate);
+  const savedEnd = accessEndFields(user.accessUntil);
+  const [end, setEnd] = useState(savedEnd);
+  const iso = accessEndIso(end);
   const save = useMutation({
     mutationFn: (accessUntil: string | null) => updateUser(user.id, { accessUntil }),
     onSuccess: (saved) => {
-      setDate(dateInputValue(saved.accessUntil));
+      setEnd(accessEndFields(saved.accessUntil));
       onSaved(saved);
       toast.show({ message: saved.accessUntil ? "Срок доступа сохранён" : "Доступ сделан бессрочным" });
     },
   });
   const status = user.accessUntil ? `${new Date(user.accessUntil).getTime() <= Date.now() ? "Закончился" : "До"} ${formatDate(user.accessUntil)}` : "Бессрочно";
-  const unchanged = !date || date === savedDate;
+  const unchanged = !iso || (end.date === savedEnd.date && end.time === savedEnd.time);
 
   return (
-    <form className="flex flex-col items-start gap-2.5" onSubmit={(e) => { e.preventDefault(); if (!unchanged) save.mutate(endOfDay(date)); }} data-testid="admin-access-until">
+    <form className="flex flex-col items-start gap-2.5" onSubmit={(e) => { e.preventDefault(); if (!unchanged && !save.isPending) save.mutate(iso); }} data-testid="admin-access-until">
       <h3 className="m-0 text-base font-semibold">Срок доступа: {status}</h3>
-      <div className="w-full max-w-xs">
-        <TextField label="До какого дня" hint="Включительно" type="date" value={date} onChange={(e) => setDate(e.target.value)} />
-      </div>
-      <DatePresets onPick={setDate} disabled={save.isPending} />
+      <AccessEndFields label="До какого дня" value={end} onChange={setEnd} disabled={save.isPending} />
       <div className="flex flex-wrap gap-2">
         <Button type="submit" variant="outline" size="sm" loading={save.isPending && save.variables !== null} disabled={unchanged || save.isPending}>
           Сохранить срок
@@ -374,12 +381,16 @@ const modeOptions = [{ value: "grant", label: "Начислить" }, { value: "
 function CreditsForm({
   userId,
   userEmail,
+  creditScale,
+  currency,
   balance,
   onChanged,
   onConflictRefresh,
 }: {
   userId: string;
   userEmail: string;
+  creditScale: number;
+  currency: Currency | null;
   balance: number;
   onChanged: (nextBalance?: number) => void;
   onConflictRefresh: () => void;
@@ -391,7 +402,12 @@ function CreditsForm({
   const [expiryDate, setExpiryDate] = useState("");
   const [showAmountError, setShowAmountError] = useState(false);
   const [confirmingDebit, setConfirmingDebit] = useState(false);
-  const amount = parseIntRange(amountText, 1, MAX_GRANT);
+  const [unit, setUnit] = useState<"studio" | "money">("studio");
+  const inMoney = unit === "money" && mode === "grant" && currency;
+  const moneyAmount = inMoney ? moneyCredits(amountText, creditScale) : null;
+  const display = { creditCurrency: currency, creditScale };
+  const rawAmount = parseIntRange(amountText, 1, MAX_GRANT);
+  const amount = inMoney ? (moneyAmount !== null && moneyAmount <= MAX_GRANT ? moneyAmount : null) : rawAmount;
   const debit = mode === "debit";
   const [stores] = useState(() => ({ grant: grantAttempts(tabStorage(), "grant"), debit: grantAttempts(tabStorage(), "debit") }));
 
@@ -399,7 +415,7 @@ function CreditsForm({
     mutationFn: (input: { mode: CreditsMode; amount: number; reason: string; expiresAt: string | null; clientId: string }) =>
       input.mode === "debit"
         ? debitCredits(userId, { amount: input.amount, reason: input.reason || null, clientId: input.clientId })
-        : grantCredits(userId, { amount: input.amount, reason: input.reason || null, expiresAt: input.expiresAt, clientId: input.clientId }),
+        : grantCredits(userId, { expectedRate: inMoney ? { currency: inMoney, rate: creditScale } : undefined, amount: input.amount, reason: input.reason || null, expiresAt: input.expiresAt, clientId: input.clientId }),
     onSuccess: (result, input) => {
       stores[input.mode].forget(userId);
       setDone({ ...result, mode: input.mode });
@@ -416,7 +432,8 @@ function CreditsForm({
 
   const amountError =
     showAmountError && amount === null
-      ? `Целое число от 1 до ${formatCredits(MAX_GRANT)}`
+      ? inMoney ? (moneyAmount === null ? "Укажите сумму за целое число кредитов" : `Максимум ${formatCredits(MAX_GRANT)} кредитов`)
+        : `Целое число от 1 до ${formatCredits(MAX_GRANT)}`
       : debit && amount !== null && amount > balance ? `На балансе только ${formatCredits(balance)}` : undefined;
 
   const nextBalance = amount !== null && (!debit || amount <= balance) ? (debit ? balance - amount : balance + amount) : null;
@@ -461,13 +478,41 @@ function CreditsForm({
         options={modeOptions}
         value={mode}
         disabled={send.isPending}
-        onValueChange={(next) => { setMode(next === "debit" ? "debit" : "grant"); setDone(null); send.reset(); }}
+        onValueChange={(next) => {
+          if (inMoney) setAmountText("");
+          setUnit("studio");
+          setMode(next === "debit" ? "debit" : "grant");
+          setShowAmountError(false);
+          setDone(null);
+          send.reset();
+        }}
       />
       <div className="flex flex-col gap-1">
-        <TextField label="Сколько кредитов" inputMode="numeric" value={amountText} onChange={(e) => setAmountText(e.target.value)} error={amountError} />
+        {!debit && currency && (
+          <SegmentedControl
+            aria-label="В каких единицах указать сумму"
+            options={[
+              { value: "studio", label: "Кредиты" },
+              { value: "money", label: currencyNames[currency] },
+            ]}
+            value={unit}
+            disabled={send.isPending}
+            onValueChange={(next) => {
+              setUnit(next === "money" ? "money" : "studio");
+              setAmountText("");
+              setShowAmountError(false);
+              setDone(null);
+            }}
+          />
+        )}
+        <TextField label={inMoney ? `Сумма, ${currencySymbol(inMoney)}` : "Сколько кредитов студии"} inputMode={inMoney ? "decimal" : "numeric"} value={amountText} onChange={(e) => setAmountText(e.target.value)} error={amountError} />
+        {inMoney && <p className="m-0 text-xs" data-testid="money-conversion">
+          1 {currencySymbol(inMoney)} = {creditRateText(creditScale)} кр.{amount !== null && `. К начислению ${formatCredits(amount)} кр. студии`}
+        </p>}
         {nextBalance !== null && (
           <p className="m-0 text-xs text-[var(--yk-muted)] tabular-nums">
-            Баланс: {formatCredits(balance)} → {formatCredits(nextBalance)} кр.
+            Баланс студии: {formatCredits(balance)} → {formatCredits(nextBalance)} кр.
+            {(currency || creditScale !== 1) && <><br />Клиент увидит {displayCredits(nextBalance, display)}{!currency && " кр."}</>}
           </p>
         )}
       </div>

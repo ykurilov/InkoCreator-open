@@ -92,6 +92,20 @@
       "when": 1797912095724,
       "tag": "0012_common_adam_destine",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1797928608244,
+      "tag": "0013_credit_scale",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1797929774895,
+      "tag": "0014_credit_currency",
+      "breakpoints": true
     }
   ]
 }

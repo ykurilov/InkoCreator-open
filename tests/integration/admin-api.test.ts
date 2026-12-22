@@ -107,23 +107,37 @@ describe("PATCH /api/admin/users/:id", () => {
 });
 
 describe("POST /api/admin/users/:id/grants", () => {
+  it("начисление в валюте проверяет актуальную цену и валюту под блокировкой кошелька", async () => {
+    const { db, send } = await asAdmin();
+    const target = (await loginAs(db)).user;
+    const path = `/api/admin/users/${target.id}`;
+    expect((await send("PATCH", path, { creditCurrency: "EUR" })).status).toBe(422);
+    expect((await send("PATCH", path, { creditCurrency: "EUR", creditScale: 0.001 })).status).toBe(200);
+    const body = { amount: 3000, clientId: newId() };
+    for (const expectedRate of [{ currency: "USD", rate: 0.001 }, { currency: "EUR", rate: 0.01 }]) {
+      expect((await send("POST", path + "/grants", { ...body, expectedRate })).status).toBe(409);
+    }
+    const result = await send("POST", path + "/grants", { ...body, expectedRate: { currency: "EUR", rate: 0.001 } });
+    expect(await result.json()).toMatchObject({ balance: 3000 });
+  });
+
   it("возвращает операцию и баланс; повтор с тем же clientId не начисляет дважды", async () => {
     const { db, session, send } = await asAdmin();
     const target = (await loginAs(db)).user;
-    const body = { amount: 1000, reason: "на пробу", clientId: newId() };
+    const body = { amount: 6_000_000, reason: "на пробу", clientId: newId() };
 
     const first = await send("POST", `/api/admin/users/${target.id}/grants`, body);
     expect(first.status).toBe(200);
     const firstBody = await first.json();
     expect(firstBody).toMatchObject({
-      balance: 1000,
-      operation: { kind: "grant", amount: 1000, balanceAfter: 1000, reason: "на пробу", actorId: session.user.id },
+      balance: 6_000_000,
+      operation: { kind: "grant", amount: 6_000_000, balanceAfter: 6_000_000, reason: "на пробу", actorId: session.user.id },
     });
 
     const repeated = await send("POST", `/api/admin/users/${target.id}/grants`, body);
     const repeatedBody = await repeated.json();
     expect(repeatedBody.operation.id).toBe(firstBody.operation.id);
-    expect(repeatedBody.balance).toBe(1000);
+    expect(repeatedBody.balance).toBe(6_000_000);
     // Повтор назван повтором: админ, который хотел начислить ещё столько же, видит, что второго начисления не было.
     expect(firstBody.repeated).toBeUndefined();
     expect(repeatedBody.repeated).toBe(true);
@@ -145,7 +159,7 @@ describe("POST /api/admin/users/:id/grants", () => {
   it("сумма не положительная или дробная — 422; неизвестный пользователь — 404", async () => {
     const { db, send } = await asAdmin();
     const target = (await loginAs(db)).user;
-    for (const amount of [0, -5, 1.5, "100"]) {
+    for (const amount of [0, -5, 1.5, "100", 10_000_001]) {
       const response = await send("POST", `/api/admin/users/${target.id}/grants`, { amount, clientId: newId() });
       expect(response.status, String(amount)).toBe(422);
     }
@@ -232,6 +246,8 @@ describe("GET /api/admin/users", () => {
       hasPassword: false,
       keySetId: expect.any(String),
       priceMarkup: null,
+      creditScale: null,
+      creditCurrency: null,
     });
   });
 

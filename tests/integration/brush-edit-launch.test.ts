@@ -661,7 +661,7 @@ describe("POST /api/edits: без выделения — вся картинка
 });
 
 describe("POST /api/edits: конкурентная смена наценки", () => {
-  it("Audit8 F7: конкурентная смена наценки при launchEdit возвращает 409 price_changed с пересчитанной новой ценой", async () => {
+  it("Audit8 F7: старая наценка не меняет списание при launchEdit", async () => {
     const t = await setup();
     const source = await t.readySource();
     const before = await t.balance();
@@ -672,7 +672,7 @@ describe("POST /api/edits: конкурентная смена наценки", 
       newMarkup,
       PRICE_TABLE,
     );
-    expect(expectedNewPrice).toBeGreaterThan(payload.expectedPrice);
+    expect(expectedNewPrice).toBe(payload.expectedPrice);
 
     let lockAcquired!: () => void;
     const locked = new Promise<void>((resolve) => (lockAcquired = resolve));
@@ -693,9 +693,7 @@ describe("POST /api/edits: конкурентная смена наценки", 
     await holder;
 
     const response = await responsePromise;
-    expect(response.status).toBe(409);
-    const json = await response.json();
-    expect(json).toMatchObject({ error: "price_changed", price: expectedNewPrice });
-    expect(await t.balance()).toBe(before);
+    expect(response.status).toBe(201);
+    expect(await t.balance()).toBe(before - payload.expectedPrice);
   });
 });

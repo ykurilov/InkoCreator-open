@@ -1,21 +1,10 @@
-import type { AdminPricing, ElevenLabsPricingResponse } from "@shared/api/key-sets";
+import type { ElevenLabsPricingResponse } from "@shared/api/key-sets";
 import { IMAGE_EL_MODELS, MODELS } from "@shared/catalog";
 import type { ElevenLabsPriceTable } from "@shared/elevenlabs-prices";
 import { studioCreditsOf } from "@shared/price-calc";
 import { VIDEO_EL_MODELS, videoCatalog } from "@shared/video-models";
 import { videoPriceOf } from "@shared/video-pricing";
 import type { VideoModel, VideoRate } from "@shared/video-types";
-import { markupText } from "./markup";
-
-export type RateDraft = { markupInput: string; synced: AdminPricing };
-
-export function syncRateDraft(current: RateDraft, incoming: AdminPricing): RateDraft {
-  return {
-    markupInput: current.markupInput !== markupText(current.synced.priceMarkup) ? current.markupInput : markupText(incoming.priceMarkup),
-    synced: incoming,
-  };
-}
-
 export type ElevenLabsEffective = ElevenLabsPricingResponse["effective"];
 export type ElevenLabsDraft = { working: ElevenLabsEffective; texts: Record<string, string>; invalid: Set<string>; synced: ElevenLabsEffective };
 

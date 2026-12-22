@@ -45,6 +45,8 @@ export async function startBootstrap(deps: AppDeps, user: SessionUser) {
       user, balance: wallet.balance, expiring: wallet.expiring,
       catalog: {
         ...publicCatalog(client.markup, catalog),
+        creditScale: client.creditScale ?? 1,
+        creditCurrency: client.creditCurrency ?? null,
         video: { priceVersion: videoPriceVersion(client.markup, catalog.video), models: catalog.video } satisfies PublicVideoCatalog,
       },
       ...(client.blocked && { generationBlocked: { code: client.blocked, message: CLIENT_BLOCK_MESSAGES[client.blocked] } }),

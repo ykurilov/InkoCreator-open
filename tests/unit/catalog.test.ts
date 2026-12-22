@@ -267,8 +267,13 @@ describe("publicCatalog", () => {
 describe("«Авто» (пропорции выбирает модель)", () => {
   const auto = (patch: Partial<typeof valid>) => validateParams({ ...valid, aspect: AUTO_ASPECT, ...patch });
 
-  it("GPT Image: «Авто» только при 1K (с референсами и без)", () => {
-    for (const id of ["gpt-image-2.6-sunburst", "gpt-image-2.6-flare", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare", "gpt-image-2"]) {
+  it("GPT Image 2.6 Flare принимает только явные пропорции", () => {
+    const flare = findModel("gpt-image-2.6-flare")!;
+    for (const refs of [0, 1]) expect(aspectChoices(flare, "1K", refs)).toEqual(flare.aspects);
+  });
+
+  it("Остальные GPT Image: «Авто» только при 1K (с референсами и без)", () => {
+    for (const id of ["gpt-image-2.6-sunburst", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare", "gpt-image-2"]) {
       const model = findModel(id)!;
       expect(autoResolutions(model, 0), id).toEqual(["1K"]);
       expect(autoResolutions(model, 1), id).toEqual(["1K"]);
