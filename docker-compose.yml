@@ -1,6 +1,6 @@
 # Два режима:
 #   разработка — `docker compose up -d db`: только база, приложение запускается через `pnpm dev`;
-#   свой сервер — `docker compose up -d --build`: база и приложение (см. README.md, раздел «Свой сервер»).
+#   свой сервер — `docker compose up -d --build`: база, студия и серверный браузер (см. README.md, раздел «Свой сервер»).
 services:
   db:
     image: postgres:17
@@ -19,13 +19,54 @@ services:
       retries: 30
     restart: unless-stopped
 
+  browser:
+    build:
+      context: ./browser
+    platform: linux/amd64
+    init: true
+    shm_size: 2gb
+    mem_limit: 4g
+    pids_limit: 1024
+    cap_add:
+      - SYS_ADMIN
+    environment:
+      ANTIDEBOT_BIND: 0.0.0.0:3000
+      ANTIDEBOT_API_TOKEN: ${ANTIDEBOT_API_TOKEN:-}
+      ANTIDEBOT_ENCRYPTION_KEY: ${ANTIDEBOT_ENCRYPTION_KEY:-}
+      ANTIDEBOT_DATA_DIR: /data
+      ENABLE_VNC: "1"
+    volumes:
+      - browser-data:/data
+    networks: [browser-net]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - test -n "$$ANTIDEBOT_ENCRYPTION_KEY" && curl -fsS http://127.0.0.1:3000/api/health >/dev/null && curl -fsS http://127.0.0.1:6080/vnc.html >/dev/null
+      interval: 5s
+      timeout: 4s
+      retries: 15
+    restart: unless-stopped
+
   app:
+    networks: [default, browser-net]
     build: .
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>r.json()).then(h=>process.exit(h.status==='ready'?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
     depends_on:
+      browser:
+        condition: service_healthy
       db:
         condition: service_healthy
     environment:
       NODE_ENV: production
+      ANTIDEBOT_BASE_URL: ${ANTIDEBOT_BASE_URL:-http://browser:3000}
+      ANTIDEBOT_API_TOKEN: ${ANTIDEBOT_API_TOKEN:-}
+      ANTIDEBOT_VNC_URL: ${ANTIDEBOT_VNC_URL:-http://browser:6080}
+      ANTIDEBOT_VNC_BASIC_AUTH: ${ANTIDEBOT_VNC_BASIC_AUTH:-}
       DATABASE_URL: postgres://${POSTGRES_USER:-inkocreator}:${POSTGRES_PASSWORD:-inkocreator}@db:5432/${POSTGRES_DB:-inkocreator}
       APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:?задайте APP_ENCRYPTION_KEY в .env (openssl rand -hex 32)}
       FILES_URL_SECRET: ${FILES_URL_SECRET:?задайте FILES_URL_SECRET в .env (openssl rand -hex 32)}
@@ -33,7 +74,7 @@ services:
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
-      TRUST_PROXY: ${TRUST_PROXY:-}
+      TRUST_PROXY: ${TRUST_PROXY:-0}
       ERROR_LOG_DIR: /data/logs
     ports:
       - "127.0.0.1:${PORT:-3000}:3000"
@@ -46,3 +87,7 @@ services:
 volumes:
   db-data:
   app-data:
+  browser-data:
+
+networks:
+  browser-net:

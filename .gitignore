@@ -12,3 +12,6 @@ playwright-report/
 .imac-runner-deps
 # Модели выделений: скачиваются scripts/fetch-mask-models.mjs
 server/masks/models/*.onnx
+
+browser/target/
+browser/*.sqlite*
