@@ -222,4 +222,527 @@ describe("runMcpKeepalivePass: защита статуса pending", () => {
     expect(updateWheres[1]!.sql).toMatch(/"key_sets"\."elevenlabs_mcp_checked_at"\s+is null/i);
     expect(updateWheres[1]!.sql).toMatch(/"key_sets"\."updated_at"\s*=\s*\$/);
   });
+
+  it("Audit12 Task4: recoverStalePendingMcp сбрасывает просроченный pending БЕЗ токена (первое подключение)", async () => {
+    const dialect = new PgDialect();
+    const config = testConfig({
+      antidebot: {
+        baseUrl: "http://127.0.0.1:8787",
+        apiToken: "master_tok",
+        mcpUrl: "https://api.elevenlabs.io/v1/mcp",
+        oauthClientId: "https://vscode.dev/oauth/client-metadata.json",
+      },
+    });
+    const now = new Date("2026-11-15T12:00:00Z");
+    const staleAt = new Date(now.getTime() - 20 * 60_000);
+    const idDisconnected = crypto.randomUUID();
+    const idConnectedUnfinalized = crypto.randomUUID();
+    const makeFirstPendingRow = (id: string, profileId: string) => ({
+      id,
+      name: `First Pending ${profileId}`,
+      enabled: true,
+      archivedAt: null,
+      elevenlabsMode: "mcp",
+      elevenlabsMcpProfileId: profileId,
+      elevenlabsMcpUrl: null,
+      elevenlabsMcpToken: null,
+      elevenlabsMcpLastStatus: "pending",
+      elevenlabsMcpLastError: null,
+      elevenlabsMcpProxyExitIp: null,
+      elevenlabsMcpCheckedAt: staleAt,
+      updatedAt: staleAt,
+    });
+
+    const selectWheres: Array<{ sql: string; params: unknown[] }> = [];
+    const updates: Array<{ set: Record<string, unknown>; where: { sql: string; params: unknown[] } }> = [];
+    let selectCall = 0;
+
+    const fakeDb = {
+      select: () => ({
+        from: () => ({
+          where: (cond: Parameters<PgDialect["sqlToQuery"]>[0]) => {
+            selectWheres.push(dialect.sqlToQuery(cond));
+            selectCall++;
+            if (selectCall === 2) {
+              return Promise.resolve([
+                makeFirstPendingRow(idDisconnected, "prof_disc"),
+                makeFirstPendingRow(idConnectedUnfinalized, "prof_unfin"),
+              ]);
+            }
+            return Promise.resolve([]);
+          },
+        }),
+      }),
+      update: () => ({
+        set: (patch: Record<string, unknown>) => ({
+          where: (cond: Parameters<PgDialect["sqlToQuery"]>[0]) => {
+            updates.push({ set: patch, where: dialect.sqlToQuery(cond) });
+            return { returning: () => Promise.resolve([{ id: "ok" }]) };
+          },
+        }),
+      }),
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      const s = String(url);
+      if (s.includes("prof_disc")) {
+        return new Response(
+          JSON.stringify({ profile_id: "prof_disc", status: "disconnected", last_error: "OAuth expired" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ profile_id: "prof_unfin", status: "connected", last_error: null }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const recovered = await runMcpKeepalivePass(
+      { config, db: fakeDb as never, clock: { now: () => now } },
+      { fetch: fetchMock, pingGapMinMs: 0, pingGapMaxMs: 0 },
+    );
+
+    expect(recovered).toBe(2);
+    // В SELECT pending-наборов нет фильтра elevenlabs_mcp_token IS NOT NULL
+    expect(selectWheres[1]!.sql).not.toMatch(/elevenlabs_mcp_token.*is not null/i);
+    expect(updates).toHaveLength(2);
+    expect(updates[0]!.set).toMatchObject({
+      elevenlabsMcpLastStatus: "disconnected",
+      elevenlabsMcpLastError: "OAuth expired",
+    });
+    expect(updates[0]!.where.sql).toMatch(/"key_sets"\."elevenlabs_mcp_token"\s+is null/i);
+    // Когда Antidebot вернул connected, но токена в студии нет — не ставим connected и не пишем токен
+    expect(updates[1]!.set).toMatchObject({
+      elevenlabsMcpLastStatus: "error",
+    });
+    expect(String(updates[1]!.set.elevenlabsMcpLastError)).toMatch(/подтверждение в браузере готово.*завершите подключение mcp/i);
+    expect("elevenlabsMcpToken" in updates[1]!.set).toBe(false);
+  });
+
+  it("Audit13 Task5a: recoverStalePendingMcp без токена при status=pending и pending_expires_at=null сбрасывает в disconnected после 2*pendingStaleMs", async () => {
+    const config = testConfig({
+      antidebot: {
+        baseUrl: "http://127.0.0.1:8787",
+        apiToken: "master_tok",
+        mcpUrl: "https://api.elevenlabs.io/v1/mcp",
+        oauthClientId: "https://vscode.dev/oauth/client-metadata.json",
+      },
+    });
+    const now = new Date("2026-11-15T12:00:00Z");
+    const freshStaleAt = new Date(now.getTime() - 20 * 60_000); // >= 15m, < 30m
+    const veryStaleAt = new Date(now.getTime() - 35 * 60_000); // >= 30m (2 * pendingStaleMs)
+    const idWait = crypto.randomUUID();
+    const idExpire = crypto.randomUUID();
+    const makeRow = (id: string, profileId: string, checkedAt: Date) => ({
+      id,
+      name: `NoExp ${profileId}`,
+      enabled: true,
+      archivedAt: null,
+      elevenlabsMode: "mcp",
+      elevenlabsMcpProfileId: profileId,
+      elevenlabsMcpUrl: null,
+      elevenlabsMcpToken: null,
+      elevenlabsMcpLastStatus: "pending",
+      elevenlabsMcpLastError: null,
+      elevenlabsMcpProxyExitIp: null,
+      elevenlabsMcpCheckedAt: checkedAt,
+      updatedAt: checkedAt,
+    });
+
+    const updates: Array<{ set: Record<string, unknown> }> = [];
+    let selectCall = 0;
+    const fakeDb = {
+      select: () => ({
+        from: () => ({
+          where: () => {
+            selectCall++;
+            if (selectCall === 2) {
+              return Promise.resolve([
+                makeRow(idWait, "prof_wait", freshStaleAt),
+                makeRow(idExpire, "prof_expire", veryStaleAt),
+              ]);
+            }
+            return Promise.resolve([]);
+          },
+        }),
+      }),
+      update: () => ({
+        set: (patch: Record<string, unknown>) => ({
+          where: () => {
+            updates.push({ set: patch });
+            return { returning: () => Promise.resolve([{ id: idExpire }]) };
+          },
+        }),
+      }),
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      const pid = String(url).includes("prof_wait") ? "prof_wait" : "prof_expire";
+      return new Response(
+        JSON.stringify({ profile_id: pid, status: "pending", pending_expires_at: null, last_error: null }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const invalidated: string[] = [];
+    const recovered = await runMcpKeepalivePass(
+      {
+        config,
+        db: fakeDb as never,
+        clock: { now: () => now },
+        keySets: { invalidate: (id?: string) => { if (id) invalidated.push(id); } } as never,
+      },
+      { fetch: fetchMock, pingGapMinMs: 0, pingGapMaxMs: 0 },
+    );
+
+    expect(recovered).toBe(1);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.set).toMatchObject({
+      elevenlabsMcpLastStatus: "disconnected",
+      elevenlabsMcpLastError: "время ожидания подтверждения MCP истекло",
+    });
+    expect(invalidated).toEqual([idExpire]);
+  });
+
+  it("Audit13 Task5b: recoverStalePendingMcp со старым токеном проверяет pending_expires_at и сбрасывает просроченный pending", async () => {
+    const config = testConfig({
+      antidebot: {
+        baseUrl: "http://127.0.0.1:8787",
+        apiToken: "master_tok",
+        mcpUrl: "https://api.elevenlabs.io/v1/mcp",
+        oauthClientId: "https://vscode.dev/oauth/client-metadata.json",
+      },
+    });
+    const cipher = cipherOf(config);
+    const now = new Date("2026-11-15T12:00:00Z");
+    const staleAt20m = new Date(now.getTime() - 20 * 60_000);
+    const staleAt35m = new Date(now.getTime() - 35 * 60_000);
+
+    const idExpiredAt = crypto.randomUUID();
+    const idNullExp = crypto.randomUUID();
+    const idStillLive = crypto.randomUUID();
+    const makeRow = (id: string, profileId: string, checkedAt: Date) => ({
+      id,
+      name: `TokPending ${profileId}`,
+      enabled: true,
+      archivedAt: null,
+      elevenlabsMode: "mcp",
+      elevenlabsMcpProfileId: profileId,
+      elevenlabsMcpUrl: `http://127.0.0.1:8787/api/profiles/${profileId}/mcp`,
+      elevenlabsMcpToken: sealMcpToken(cipher, id, `gw_${profileId}`),
+      elevenlabsMcpLastStatus: "pending",
+      elevenlabsMcpLastError: null,
+      elevenlabsMcpProxyExitIp: null,
+      elevenlabsMcpCheckedAt: checkedAt,
+      updatedAt: checkedAt,
+    });
+
+    const updates: Array<{ set: Record<string, unknown> }> = [];
+    let selectCall = 0;
+    const fakeDb = {
+      select: () => ({
+        from: () => ({
+          where: () => {
+            selectCall++;
+            if (selectCall === 2) {
+              return Promise.resolve([
+                makeRow(idExpiredAt, "prof_exp", staleAt20m),
+                makeRow(idNullExp, "prof_nullexp", staleAt35m),
+                makeRow(idStillLive, "prof_live", staleAt20m),
+              ]);
+            }
+            return Promise.resolve([]);
+          },
+        }),
+      }),
+      update: () => ({
+        set: (patch: Record<string, unknown>) => ({
+          where: () => {
+            updates.push({ set: patch });
+            return { returning: () => Promise.resolve([{ id: "ok" }]) };
+          },
+        }),
+      }),
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      const s = String(url);
+      if (s.includes("prof_exp")) {
+        return new Response(
+          JSON.stringify({ profile_id: "prof_exp", status: "pending", pending_expires_at: new Date(now.getTime() - 60_000).toISOString() }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (s.includes("prof_nullexp")) {
+        return new Response(
+          JSON.stringify({ profile_id: "prof_nullexp", status: "pending", pending_expires_at: null }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ profile_id: "prof_live", status: "pending", pending_expires_at: new Date(now.getTime() + 5 * 60_000).toISOString() }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const invalidated: string[] = [];
+    const recovered = await runMcpKeepalivePass(
+      {
+        config,
+        db: fakeDb as never,
+        clock: { now: () => now },
+        keySets: { invalidate: (id?: string) => { if (id) invalidated.push(id); } } as never,
+      },
+      { fetch: fetchMock, pingGapMinMs: 0, pingGapMaxMs: 0 },
+    );
+
+    expect(recovered).toBe(2);
+    expect(updates).toHaveLength(2);
+    for (const u of updates) {
+      expect(u.set.elevenlabsMcpLastStatus).toBe("disconnected");
+      expect(String(u.set.elevenlabsMcpLastError)).toMatch(/время ожидания/i);
+    }
+    expect(invalidated).toEqual([idExpiredAt, idNullExp]);
+  });
+
+  it("Audit13 Task5c: recoverStalePendingMcp при 401/404 старого токена или нечитаемом токене проверяет статус мастер-токеном и выводит из pending", async () => {
+    const config = testConfig({
+      antidebot: {
+        baseUrl: "http://127.0.0.1:8787",
+        apiToken: "master_tok",
+        mcpUrl: "https://api.elevenlabs.io/v1/mcp",
+        oauthClientId: "https://vscode.dev/oauth/client-metadata.json",
+      },
+    });
+    const cipher = cipherOf(config);
+    const now = new Date("2026-11-15T12:00:00Z");
+    const staleAt = new Date(now.getTime() - 20 * 60_000);
+
+    const id401Connected = crypto.randomUUID();
+    const id404Gone = crypto.randomUUID();
+    const idUnreadable = crypto.randomUUID();
+
+    const rows = [
+      {
+        id: id401Connected,
+        name: "Revoked Token",
+        enabled: true,
+        archivedAt: null,
+        elevenlabsMode: "mcp",
+        elevenlabsMcpProfileId: "prof_401",
+        elevenlabsMcpUrl: "http://127.0.0.1:8787/api/profiles/prof_401/mcp",
+        elevenlabsMcpToken: sealMcpToken(cipher, id401Connected, "old_revoked_gw_tok"),
+        elevenlabsMcpLastStatus: "pending",
+        elevenlabsMcpLastError: null,
+        elevenlabsMcpProxyExitIp: null,
+        elevenlabsMcpCheckedAt: staleAt,
+        updatedAt: staleAt,
+      },
+      {
+        id: id404Gone,
+        name: "Deleted Profile",
+        enabled: true,
+        archivedAt: null,
+        elevenlabsMode: "mcp",
+        elevenlabsMcpProfileId: "prof_404",
+        elevenlabsMcpUrl: "http://127.0.0.1:8787/api/profiles/prof_404/mcp",
+        elevenlabsMcpToken: sealMcpToken(cipher, id404Gone, "old_404_gw_tok"),
+        elevenlabsMcpLastStatus: "pending",
+        elevenlabsMcpLastError: null,
+        elevenlabsMcpProxyExitIp: null,
+        elevenlabsMcpCheckedAt: staleAt,
+        updatedAt: staleAt,
+      },
+      {
+        id: idUnreadable,
+        name: "Unreadable Token",
+        enabled: true,
+        archivedAt: null,
+        elevenlabsMode: "mcp",
+        elevenlabsMcpProfileId: "prof_unreadable",
+        elevenlabsMcpUrl: "http://127.0.0.1:8787/api/profiles/prof_unreadable/mcp",
+        elevenlabsMcpToken: "v1:broken:ciphertext",
+        elevenlabsMcpLastStatus: "pending",
+        elevenlabsMcpLastError: null,
+        elevenlabsMcpProxyExitIp: null,
+        elevenlabsMcpCheckedAt: staleAt,
+        updatedAt: staleAt,
+      },
+    ];
+
+    const updates: Array<{ set: Record<string, unknown> }> = [];
+    let selectCall = 0;
+    const fakeDb = {
+      select: () => ({
+        from: () => ({
+          where: () => {
+            selectCall++;
+            if (selectCall === 2) return Promise.resolve(rows);
+            return Promise.resolve([]);
+          },
+        }),
+      }),
+      update: () => ({
+        set: (patch: Record<string, unknown>) => ({
+          where: () => {
+            updates.push({ set: patch });
+            return { returning: () => Promise.resolve([{ id: "ok" }]) };
+          },
+        }),
+      }),
+    };
+
+    const authHeadersSeen: Array<{ url: string; auth: string }> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const s = String(url);
+      const auth = String((init?.headers as Record<string, string> | undefined)?.Authorization ?? "");
+      authHeadersSeen.push({ url: s, auth });
+
+      if (s.includes("prof_401")) {
+        if (auth === "Bearer old_revoked_gw_tok") {
+          return new Response(JSON.stringify({ detail: "Invalid token" }), { status: 401 });
+        }
+        expect(auth).toBe("Bearer master_tok");
+        // Даже если на Antidebot профиль connected, старый токен в БД мёртв → нельзя ставить connected!
+        return new Response(JSON.stringify({ profile_id: "prof_401", status: "connected", last_error: null }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (s.includes("prof_404")) {
+        return new Response(JSON.stringify({ detail: "Profile not found" }), { status: 404 });
+      }
+      expect(auth).toBe("Bearer master_tok");
+      return new Response(JSON.stringify({ profile_id: "prof_unreadable", status: "disconnected", last_error: "OAuth reset" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const invalidated: string[] = [];
+    const recovered = await runMcpKeepalivePass(
+      {
+        config,
+        db: fakeDb as never,
+        clock: { now: () => now },
+        keySets: { invalidate: (id?: string) => { if (id) invalidated.push(id); } } as never,
+      },
+      { fetch: fetchMock, pingGapMinMs: 0, pingGapMaxMs: 0 },
+    );
+
+    expect(recovered).toBe(3);
+    expect(updates).toHaveLength(3);
+    // 1. 401 → master вернул connected, но БД держит старый токен → error (не connected!)
+    expect(updates[0]!.set.elevenlabsMcpLastStatus).toBe("error");
+    // 2. 404 → master вернул 404 → disconnected
+    expect(updates[1]!.set.elevenlabsMcpLastStatus).toBe("disconnected");
+    // 3. Нечитаемый токен → проверен мастер-токеном → disconnected
+    expect(updates[2]!.set.elevenlabsMcpLastStatus).toBe("disconnected");
+    expect(invalidated).toEqual([id401Connected, id404Gone, idUnreadable]);
+  });
+
+  it("Audit14B: recoverStalePendingMcp ставит disconnected при истечении pending в master-ветке и пишет про адрес MCP при отсутствии elevenlabsMcpUrl", async () => {
+    const config = testConfig({
+      antidebot: {
+        baseUrl: "http://127.0.0.1:8787",
+        apiToken: "master_tok",
+        mcpUrl: "https://api.elevenlabs.io/v1/mcp",
+        oauthClientId: "https://vscode.dev/oauth/client-metadata.json",
+      },
+    });
+    const cipher = cipherOf(config);
+    const now = new Date("2026-11-15T12:00:00Z");
+    const staleAt = new Date(now.getTime() - 20 * 60_000);
+
+    const idMasterExpired = crypto.randomUUID();
+    const idNoUrl = crypto.randomUUID();
+
+    const rows = [
+      {
+        id: idMasterExpired,
+        name: "Master Expired Pending",
+        enabled: true,
+        archivedAt: null,
+        elevenlabsMode: "mcp",
+        elevenlabsMcpProfileId: "prof_master_exp",
+        elevenlabsMcpUrl: "http://127.0.0.1:8787/api/profiles/prof_master_exp/mcp",
+        elevenlabsMcpToken: "v1:broken:ciphertext",
+        elevenlabsMcpLastStatus: "pending",
+        elevenlabsMcpLastError: null,
+        elevenlabsMcpProxyExitIp: null,
+        elevenlabsMcpCheckedAt: staleAt,
+        updatedAt: staleAt,
+      },
+      {
+        id: idNoUrl,
+        name: "Readable Token Without URL",
+        enabled: true,
+        archivedAt: null,
+        elevenlabsMode: "mcp",
+        elevenlabsMcpProfileId: "prof_no_url",
+        elevenlabsMcpUrl: null,
+        elevenlabsMcpToken: sealMcpToken(cipher, idNoUrl, "valid_gw_tok"),
+        elevenlabsMcpLastStatus: "pending",
+        elevenlabsMcpLastError: null,
+        elevenlabsMcpProxyExitIp: null,
+        elevenlabsMcpCheckedAt: staleAt,
+        updatedAt: staleAt,
+      },
+    ];
+
+    const updates: Array<{ set: Record<string, unknown> }> = [];
+    let selectCall = 0;
+    const fakeDb = {
+      select: () => ({
+        from: () => ({
+          where: () => {
+            selectCall++;
+            if (selectCall === 2) return Promise.resolve(rows);
+            return Promise.resolve([]);
+          },
+        }),
+      }),
+      update: () => ({
+        set: (patch: Record<string, unknown>) => ({
+          where: () => {
+            updates.push({ set: patch });
+            return { returning: () => Promise.resolve([{ id: "ok" }]) };
+          },
+        }),
+      }),
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      const s = String(url);
+      if (s.includes("prof_master_exp")) {
+        return new Response(
+          JSON.stringify({
+            profile_id: "prof_master_exp",
+            status: "pending",
+            pending_expires_at: new Date(now.getTime() - 60_000).toISOString(),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ profile_id: "prof_no_url", status: "connected", last_error: null }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const recovered = await runMcpKeepalivePass(
+      { config, db: fakeDb as never, clock: { now: () => now } },
+      { fetch: fetchMock, pingGapMinMs: 0, pingGapMaxMs: 0 },
+    );
+
+    expect(recovered).toBe(2);
+    expect(updates).toHaveLength(2);
+    expect(updates[0]!.set).toMatchObject({
+      elevenlabsMcpLastStatus: "disconnected",
+      elevenlabsMcpLastError: "время ожидания подтверждения MCP истекло",
+    });
+    expect(updates[1]!.set.elevenlabsMcpLastStatus).toBe("error");
+    expect(String(updates[1]!.set.elevenlabsMcpLastError)).toContain("не задан адрес подключения MCP");
+    expect(String(updates[1]!.set.elevenlabsMcpLastError)).not.toContain("токен MCP устарел");
+  });
 });

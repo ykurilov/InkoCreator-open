@@ -15,6 +15,7 @@ const loginBody = z.object({
   access: z.enum(["active", "blocked"]).default("active"),
   balance: z.number().int().min(0).default(0),
   uploadedBytes: z.number().int().min(0).default(0),
+  mcpEnabled: z.boolean().default(false),
 });
 
 async function testKeySet(deps: AppDeps): Promise<string | null> {
@@ -29,13 +30,13 @@ export function testRoutes(app: App, deps: AppDeps) {
     const body = loginBody.parse(await c.req.json());
     const email = body.email.toLowerCase();
     await deps.db.insert(users)
-      .values({ id: newId(), email, role: body.role, name: body.name, access: body.access, balance: body.balance, keySetId: await testKeySet(deps) })
+      .values({ id: newId(), email, role: body.role, name: body.name, access: body.access, balance: body.balance, keySetId: await testKeySet(deps), mcpEnabled: body.mcpEnabled })
       .onConflictDoNothing({ target: users.email });
     const [user] = await deps.db.select({ id: users.id }).from(users).where(eq(users.email, email));
     const now = deps.clock.now();
     if (body.uploadedBytes > 0) {
       const id = newId();
-      await deps.db.insert(references).values({ id, userId: user!.id, source: "upload", fileKey: `u/${user!.id}/reference/${id}.webp`, bytes: body.uploadedBytes, mime: "image/webp", removedAt: now, createdAt: now });
+      await deps.db.insert(references).values({ id, userId: user!.id, source: "upload", fileKey: `u/${user!.id}/reference/${id}.webp`, bytes: body.uploadedBytes, mime: "image/webp", createdAt: now });
     }
     writeSessionCookie(c, deps, await createSession(deps.db, user!.id, now));
     return c.json({ ok: true });

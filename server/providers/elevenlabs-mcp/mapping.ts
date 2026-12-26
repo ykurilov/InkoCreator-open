@@ -10,7 +10,7 @@ export type ResolvedMcpTools = {
   uploadAsset: McpTool | null; createAssetUpload: McpTool | null; finalizeAssetUpload: McpTool | null;
   createFlow: McpTool | null; addFlowAssetNode: McpTool | null; addFlowNode: McpTool | null; connectFlowNodes: McpTool | null; runFlowNodes: McpTool | null;
 };
-export type ParsedFlowTaskId = { flowId: string; sessionId: string };
+export type ParsedFlowTaskId = { flowId: string; sessionId?: string };
 export type BuiltToolArgs = { kind: "image" | "video"; args: Record<string, unknown> } | { kind: "unsupported"; message: string };
 export type BuiltModelParameters<M> = { kind: "ok"; model: M; modelParameters: Record<string, unknown> } | { kind: "unsupported"; message: string };
 export type ParsedSubmitResult =
@@ -46,6 +46,7 @@ const SESSION_CONTAINER_KEYS = new Set(["sessions", "runs", "results", "outputs"
 const REASON_KEYS = ["failure_reason", "error", "code"];
 const MSG_KEYS = ["error_message", "message", "detail"];
 const TASK_ID_KEYS = ["flow_run_id", "run_id", "generation_id", "task_id", "id"];
+const EMPTY_FLOW_RESULT_KEYS = ["generations", "sessions", "runs", "results", "outputs", "items", "images", "videos"];
 
 const FAILURE_REASON_MAP: Record<string, FailureCode> = {
   moderated: "content_rejected", content_policy_violation: "content_rejected", safety_blocked: "content_rejected",
@@ -71,11 +72,16 @@ const hasParam = (props: Record<string, unknown> | null, keys: string[]) => (pro
 const pickParam = (props: Record<string, unknown> | null, keys: string[]) => hasParam(props, keys) ?? keys[0]!;
 
 export const formatFlowTaskId = (flowId: string, sessionId: string) => `flow:${flowId}:${sessionId}`;
+export const formatFlowOnlyTaskId = (flowId: string) => `flow:${flowId}`;
 
 export function parseFlowTaskId(taskId: string): ParsedFlowTaskId | null {
   if (!taskId.startsWith("flow:")) return null;
   const rest = taskId.slice(5), sep = rest.indexOf(":");
-  if (sep <= 0) return null;
+  if (sep < 0) {
+    const flowId = rest.trim();
+    return flowId ? { flowId } : null;
+  }
+  if (sep === 0) return null;
   const flowId = rest.slice(0, sep).trim(), sessionId = rest.slice(sep + 1).trim();
   return flowId && sessionId ? { flowId, sessionId } : null;
 }
@@ -292,7 +298,8 @@ export function buildStatusToolArgs(taskId: string, tool: McpTool, kind?: "image
   const props = schemaProperties(tool), flowRef = parseFlowTaskId(taskId);
   if (flowRef) {
     const flowIdKey = hasParam(props, ["flow_id", "flowId"]), sessionIdsKey = hasParam(props, ["session_ids", "sessionIds"]);
-    if (flowIdKey && sessionIdsKey) return { [flowIdKey]: flowRef.flowId, [sessionIdsKey]: [flowRef.sessionId] };
+    if (flowIdKey && flowRef.sessionId && sessionIdsKey) return { [flowIdKey]: flowRef.flowId, [sessionIdsKey]: [flowRef.sessionId] };
+    if (flowIdKey && !flowRef.sessionId) return { [flowIdKey]: flowRef.flowId };
   }
   const args: Record<string, unknown> = { [pickParam(props, TASK_ID_KEYS)]: taskId };
   const kindKey = kind ? hasParam(props, ["kind", "media_type", "type"]) : null;
@@ -304,6 +311,15 @@ export function buildGenerationsToolArgs(flowId: string | undefined, generationI
   const props = schemaProperties(tool);
   const args: Record<string, unknown> = flowId ? { [hasParam(props, ["flow_id", "flowId"]) ?? "flow_id"]: flowId } : {};
   const genIdsKey = hasParam(props, ["generation_ids", "generationIds", "ids"]);
+  if (generationIds.length === 0) {
+    const required = Array.isArray(tool.inputSchema?.required) ? tool.inputSchema.required : [];
+    const requiredGenIdsKey =
+      (genIdsKey && required.includes(genIdsKey) ? genIdsKey : null) ??
+      ["generation_ids", "generationIds", "ids"].find((k) => required.includes(k)) ??
+      null;
+    if (requiredGenIdsKey) args[requiredGenIdsKey] = [];
+    return args;
+  }
   if (genIdsKey) args[genIdsKey] = generationIds;
   else {
     const singleKey = hasParam(props, ["generation_id", "generationId", "id"]);
@@ -533,13 +549,31 @@ const mediaEventOf = (taskId: string, mediaId: string, url: string, mimeType: st
     ? { kind: "video", taskId, videoId: mediaId, url, costUsd }
     : { kind: "image", taskId, imageId: mediaId, url, costUsd };
 
+function hasExplicitEmptyFlowList(data: Record<string, unknown> | null): boolean {
+  if (!data) return false;
+  let foundCollection = false;
+  for (const key of EMPTY_FLOW_RESULT_KEYS) {
+    if (!(key in data)) continue;
+    const val = data[key];
+    if (Array.isArray(val)) {
+      if (val.length > 0) return false;
+      foundCollection = true;
+    } else if (isRecord(val)) {
+      if (Object.keys(val).length > 0) return false;
+      foundCollection = true;
+    } else if (val !== null && val !== undefined) {
+      return false;
+    }
+  }
+  return foundCollection;
+}
+
 export function parseSubmitToolResult(result: McpToolCallResult, task: ImageTask | VideoTask, fallbackFlowId?: string): ParsedSubmitResult {
   const { data, text, inlineMedia, resourceUrl } = extractPayloadData(result), recs = data ? [data] : [];
   if (result.isError) {
     const err = classifyToolError(recs, text || "Генерация не удалась");
     return err.retryAfterMs !== undefined ? { kind: "retry_later", afterMs: err.retryAfterMs } : { kind: "rejected", ...rejectPayload(err) };
   }
-  const externalId = extractFlowTaskId(data, fallbackFlowId) ?? (data && firstString(data, TASK_ID_KEYS)) ?? (inlineMedia || resourceUrl ? `mcp-sync:${task.taskId}` : "");
   const credits = extractProviderCredits(data);
   const status = (data && firstString(data, ["status", "state"]))?.toLowerCase();
   if (status && FAILED_STATUSES.has(status)) {
@@ -549,8 +583,14 @@ export function parseSubmitToolResult(result: McpToolCallResult, task: ImageTask
   const extracted = extractResultUrl(data);
   const readyUrl = extracted.url ?? resourceUrl?.url ?? inlineMedia?.dataUri;
   const mimeType = extracted.mimeType ?? resourceUrl?.mimeType ?? inlineMedia?.mimeType ?? "";
-  if (readyUrl && externalId && (status === undefined || COMPLETED_STATUSES.has(status))) {
-    return { kind: "accepted", externalId, immediateEvent: mediaEventOf(externalId, externalId, readyUrl, mimeType, task.kind === "video" ? "video" : "image", null), ...opt("actualProviderCredits", credits) };
+  const isReady = Boolean(readyUrl && (status === undefined || COMPLETED_STATUSES.has(status)));
+  const externalId =
+    extractFlowTaskId(data, fallbackFlowId) ??
+    (data ? firstString(data, TASK_ID_KEYS) : undefined) ??
+    (fallbackFlowId ? formatFlowOnlyTaskId(fallbackFlowId) : undefined) ??
+    (isReady || inlineMedia || resourceUrl ? `mcp-sync:${task.taskId}` : "");
+  if (isReady && externalId) {
+    return { kind: "accepted", externalId, immediateEvent: mediaEventOf(externalId, externalId, readyUrl!, mimeType, task.kind === "video" ? "video" : "image", null), ...opt("actualProviderCredits", credits) };
   }
   if (!externalId) throw new Error("Поставщик принял задачу без идентификатора");
   return { kind: "accepted", externalId, ...opt("actualProviderCredits", credits) };
@@ -560,13 +600,15 @@ function parsePollPayload(
   result: McpToolCallResult, taskId: string, kind: "image" | "video" | undefined, mode: "status" | "generations", fallbackCredits?: number,
 ): ParsedStatusResult {
   const { data, text, inlineMedia, resourceUrl } = extractPayloadData(result);
+  const parsedFlow = parseFlowTaskId(taskId);
+  const isFlowOnly = Boolean(parsedFlow && !parsedFlow.sessionId);
   if (result.isError) {
     const err = classifyToolError(data ? [data] : [], text);
-    if (mode === "status" && /not.?found|\b404\b/i.test(`${err.reason} ${err.rawMsg}`)) return { event: { kind: "unknown_task", taskId } };
+    if ((mode === "status" || isFlowOnly) && /not.?found|\b404\b/i.test(`${err.reason} ${err.rawMsg}`)) return { event: { kind: "unknown_task", taskId } };
     if (err.retryAfterMs !== undefined) return { event: null, rateLimitedMs: err.retryAfterMs };
     return { event: null, isSetupProblem: err.isSetupProblem, adminDetail: err.rawMsg };
   }
-  const flowRef = mode === "status" ? parseFlowTaskId(taskId) : null;
+  const flowRef = mode === "status" ? parsedFlow : null;
   const subjects = statusSubjects(data, flowRef?.sessionId);
   if (flowRef?.sessionId && data && subjects.length === 0) return { event: null };
   const matchedSession = Boolean(flowRef?.sessionId && subjects.length > 0 && subjects[0] !== data);
@@ -593,11 +635,20 @@ function parsePollPayload(
   if (mode === "generations" && status && PROCESSING_STATUSES.has(status)) return { event: { kind: "processing", taskId }, ...creditOpt };
   if (status && COMPLETED_STATUSES.has(status)) {
     const flowId = mode === "status" ? (flowRef?.flowId ?? firstStringFromAny(subjects, ["flow_id", "flowId"])) : undefined;
+    const needsGenerations =
+      mode === "status" && generationIds.length > 0
+        ? { ...opt("flowId", flowId), generationIds }
+        : mode === "status" && flowRef && !flowRef.sessionId
+          ? { flowId: flowRef.flowId, generationIds: [] }
+          : undefined;
     return {
       event: { kind: "failed", taskId: id, code: "unknown", message: "Сервис не вернул ссылку на результат" },
-      ...(mode === "status" && generationIds.length > 0 ? { needsGenerations: { ...opt("flowId", flowId), generationIds } } : {}),
+      ...(needsGenerations ? { needsGenerations } : {}),
       ...creditOpt,
     };
+  }
+  if (isFlowOnly && !status && generationIds.length === 0 && hasExplicitEmptyFlowList(data)) {
+    return { event: { kind: "unknown_task", taskId }, ...creditOpt };
   }
   return { event: null };
 }

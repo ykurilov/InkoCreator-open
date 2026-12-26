@@ -1,8 +1,8 @@
-# antidebot-browser (`v0.2.4`)
+# antidebot-browser (`v0.3.0`)
 
 Standalone pure-Rust antidetect Chromium browser server (`browser` edition).
 
-Bundles isolated profile management (SQLite WAL), deterministic fingerprint generation, loopback SOCKS5/HTTP proxy relay with GeoIP verification, patched **AliasMode Chromium 159** (`159.0.8154.34`, verified by two-layer SHA-256), virtual X11 display (`Xvfb` + `Openbox` + `noVNC`), and a fail-closed per-profile OAuth 2.1 MCP gateway (`CIMD` / `DCR`, Streamable HTTP + SSE, `fetch-media`, `upload-media`).
+Bundles isolated profile management (SQLite WAL with transparent AES-256-GCM encryption of `proxy_json` when `ANTIDEBOT_ENCRYPTION_KEY` is set), deterministic fingerprint generation, loopback SOCKS5/HTTP proxy relay with native RFC 1928 **SOCKS5 `UDP ASSOCIATE`**, **DNS/DoH/QUIC isolation**, **relay SSRF filtering**, HTTPS-only GeoIP caching (6h TTL per `exit_ip`, no direct-IP probe), persistent CDP geolocation watcher with loopback CDP URL validation, patched **AliasMode Chromium 159** (`159.0.8154.113`, verified by two-layer SHA-256), virtual X11 display (`Xvfb` + `Openbox` + `noVNC`), and a fail-closed per-profile OAuth 2.1 MCP gateway (`CIMD` / `DCR`, Streamable HTTP + SSE, `fetch-media`, `upload-media`).
 
 This edition contains **no browser automation code** (`/run` and `/jobs` do not exist and return `404`).
 
@@ -10,7 +10,7 @@ This edition contains **no browser automation code** (`/run` and `/jobs` do not 
 
 ## System Requirements & Architecture
 
-- **CPU architecture:** `linux/amd64` (`x86_64`) is required for the Docker runtime because the pinned upstream **AliasMode Chromium 159** binary (`v159.0.8154.34-aliasmode.1`) is built for `linux-x64`.
+- **CPU architecture:** `linux/amd64` (`x86_64`) is required for the Docker runtime because the pinned upstream **AliasMode Chromium 159** binary (`v159.0.8154.113-aliasmode.1`) is built for `linux-x64`.
 - **Container ports:**
   - `3000/tcp` — HTTP API (`ANTIDEBOT_BIND=0.0.0.0:3000`)
   - `6080/tcp` — noVNC web interface (`websockify` proxying localhost-only `x11vnc` on `127.0.0.1:5900` when `ENABLE_VNC=1`)
@@ -23,7 +23,7 @@ This edition contains **no browser automation code** (`/run` and `/jobs` do not 
 ### Build
 
 ```bash
-docker build -t antidebot-browser:0.2.4 .
+docker build -t antidebot-browser:0.3.0 .
 ```
 
 ### Recommended `docker-compose.yml` Service Definition
@@ -67,10 +67,16 @@ Expected response:
 {
   "status": "ok",
   "edition": "browser",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "active_profiles": 0,
-  "runtime": "AliasMode Chromium 159 (C++ antidetect) (159.0.8154.34)"
+  "runtime": "AliasMode Chromium 159 (C++ antidetect) (159.0.8154.113)"
 }
+```
+
+### Обновление до новой версии
+
+```bash
+git fetch --tags && git pull --ff-only origin main && docker compose up -d --build
 ```
 
 ---
@@ -82,7 +88,7 @@ See `.env.example` for defaults and comments:
 | Variable | Default | Description |
 |---|---|---|
 | `ANTIDEBOT_API_TOKEN` | _(required)_ | Master Bearer token for all `/api/*` endpoints except `/api/health` and `/api/oauth/client-metadata.json`. |
-| `ANTIDEBOT_ENCRYPTION_KEY` | _(optional)_ | 32-byte AES-256-GCM key (64 hex chars or 32-byte base64) for MCP OAuth token storage. Without it, non-MCP routes work and MCP routes return `503 mcp_encryption_not_configured`. |
+| `ANTIDEBOT_ENCRYPTION_KEY` | _(optional)_ | 32-byte AES-256-GCM key (64 hex chars or 32-byte base64) for MCP OAuth token storage and transparent encryption of `proxy_json` in SQLite. Without it, non-MCP routes work (proxies remain plaintext) and MCP routes return `503 mcp_encryption_not_configured`. |
 | `ANTIDEBOT_BIND` | `0.0.0.0:3000` | HTTP server listen address inside the container. |
 | `ANTIDEBOT_DATA_DIR` | `/data` | Persistent directory for SQLite database and browser profiles. |
 | `ANTIDEBOT_DEFAULT_PLATFORM` | `linux` | Default persona OS (`linux`, `windows`, `macos`). |
@@ -108,7 +114,7 @@ All endpoints except `GET /api/health` and `GET /api/oauth/client-metadata.json`
 
 | Method & Path | Description |
 |---|---|
-| `GET /api/health` | Server health, `"edition": "browser"`, `"version": "0.2.4"`, active profile count, detected Chromium runtime. |
+| `GET /api/health` | Server health, `"edition": "browser"`, `"version": "0.3.0"`, active profile count, detected Chromium runtime. |
 | `GET /api/oauth/client-metadata.json` | OAuth 2.1 CIMD Client ID Metadata Document (`200 OK` when `ANTIDEBOT_PUBLIC_BASE_URL` is configured, else `404 oauth_public_base_url_not_configured`). |
 
 ### Profiles & Browser Lifecycle (Master Token)
@@ -119,7 +125,7 @@ All endpoints except `GET /api/health` and `GET /api/oauth/client-metadata.json`
 | `POST /api/profiles` | Create a profile (`name`, optional `id`, `proxy`, `platform_os`, `timezone`, `locale`, `webrtc_policy`, `keep_open`, `group_name`, `tags`, `notes`). |
 | `GET /api/profiles/{id}` | Get profile details and live runtime status. |
 | `DELETE /api/profiles/{id}` | Stop browser, cancel pending MCP auth, and purge profile from SQLite and disk. |
-| `POST /api/profiles/{id}/check-proxy` | Verify profile proxy (3 attempts via loopback relay + GeoIP) and update quarantine status. |
+| `POST /api/profiles/{id}/check-proxy` | Verify profile proxy (3 attempts via loopback relay, `probe_socks5_udp` → `udp_supported`, HTTPS GeoIP with 6h TTL per `exit_ip`, `direct_ip: null`) and update fatal-only quarantine status. |
 | `POST /api/profiles/{id}/start` | Launch Chromium for the profile (`{"headless": false, "sync_geoip": false, "open_url": null}`). |
 | `POST /api/profiles/{id}/stop` | Gracefully close browser (`Browser.close`, fallback `SIGKILL`) and stop proxy relay. |
 | `POST /api/profiles/{id}/open-url` | Open an `http://`/`https://` URL in a running profile (`{"url": "...", "new_tab": true}`). |

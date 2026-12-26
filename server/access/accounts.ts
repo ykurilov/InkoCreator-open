@@ -2,7 +2,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { withTransaction, type Db } from "../db/client.ts";
 import { newId } from "../db/ids.ts";
-import { sessions, users } from "../db/schema.ts";
+import { mcpTokens, sessions, users } from "../db/schema.ts";
 import type { AppDeps } from "../deps.ts";
 import { HttpError } from "../http/errors.ts";
 import { clearEmailFailures } from "./login-attempts.ts";
@@ -25,7 +25,7 @@ export const accessEnded = (state: Exclude<AccessState, "open">) =>
 
 export async function createAccount(
   db: Pick<Db, "insert">,
-  input: { email: string; password: string; name?: string | null; role?: UserRow["role"]; accessUntil?: Date | null; keySetId?: string | null; creditCurrency?: UserRow["creditCurrency"]; creditScale?: number | null; priceMarkup?: number | null },
+  input: { email: string; password: string; name?: string | null; role?: UserRow["role"]; accessUntil?: Date | null; keySetId?: string | null; creditCurrency?: UserRow["creditCurrency"]; creditScale?: number | null; priceMarkup?: number | null; mcpEnabled?: boolean },
 ): Promise<UserRow> {
   const [created] = await db
     .insert(users)
@@ -33,6 +33,7 @@ export async function createAccount(
       id: newId(), email: normalizeEmail(input.email), passwordHash: await hashPassword(input.password),
       name: input.name?.trim() || null, role: input.role ?? "user", access: "active",
       accessUntil: input.accessUntil ?? null, keySetId: input.keySetId ?? null, priceMarkup: input.priceMarkup ?? null, creditScale: input.creditScale ?? null, creditCurrency: input.creditCurrency ?? null,
+      mcpEnabled: input.mcpEnabled ?? false,
     })
     .onConflictDoNothing({ target: users.email })
     .returning();
@@ -71,6 +72,7 @@ export async function setPassword(
       .where(eq(users.id, userId))
       .returning();
     await deleteUserSessions(tx, userId, keepSession);
+    await tx.delete(mcpTokens).where(eq(mcpTokens.userId, userId));
     if (updated) await clearEmailFailures(tx, updated.email);
     return updated ?? null;
   });
@@ -96,8 +98,12 @@ export async function upsertAdmin(db: Db, email: string, password: string): Prom
     await clearEmailFailures(db, normalized);
     return "created";
   }
-  await db.update(users).set({ role: "admin", access: "active", accessUntil: null, passwordHash: await hashPassword(password) }).where(eq(users.id, existing.id));
-  await deleteUserSessions(db, existing.id);
-  await clearEmailFailures(db, normalized);
+  const hash = await hashPassword(password);
+  await withTransaction(db, async (tx) => {
+    await tx.update(users).set({ role: "admin", access: "active", accessUntil: null, passwordHash: hash }).where(eq(users.id, existing.id));
+    await deleteUserSessions(tx, existing.id);
+    await tx.delete(mcpTokens).where(eq(mcpTokens.userId, existing.id));
+    await clearEmailFailures(tx, normalized);
+  });
   return "promoted";
 }

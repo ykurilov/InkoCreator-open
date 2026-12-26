@@ -2,14 +2,16 @@ import { useMemo, useState } from "react";
 import { ArrowDownIcon, ArrowUpIcon, CheckIcon, DotsSixVerticalIcon, PlusIcon, SparkleIcon, XIcon } from "@phosphor-icons/react";
 import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button, EmptyState, Icon, MonoNum, SearchField, SegmentedControl, Skeleton, useToast } from "@ykurilov/ds-react";
-import type { AdminModelsKind } from "@shared/api/model-sets";
+import type { AdminModelsCatalog, AdminModelsKind } from "@shared/api/model-sets";
+import { publicCatalog } from "@shared/catalog";
 import { searchModels } from "@shared/model-search";
 import type { ModelKind } from "@shared/model-sets";
 import { studioCreditsOf, type PriceTable } from "@shared/price-calc";
+import { videoCatalog } from "@shared/video-models";
+import { videoPriceVersion } from "@shared/video-pricing";
 import type { VideoModel } from "@shared/video-types";
 import { useSortable } from "@/features/model-sets";
 import { ApiRequestError } from "@/lib/api";
-import { fetchBootstrap, queryKeys } from "@/lib/bootstrap";
 import { adminKeys, loadAdminModels, saveNovelty, saveStarter } from "./admin-api";
 import { QueryLoadError } from "./admin-ui";
 import { formatCredits, formatDay, noveltyLabel } from "./format";
@@ -51,25 +53,38 @@ function videoMinPriceHint(model: VideoModel, markup: number): string | null {
   return Number.isFinite(minEl) ? `от ${formatCredits(studioCreditsOf(minEl, markup))} кр./сек` : null;
 }
 
+let cachedFallbackCatalog: AdminModelsCatalog | null = null;
+
+function fallbackAdminCatalog(): AdminModelsCatalog {
+  if (!cachedFallbackCatalog) {
+    cachedFallbackCatalog = {
+      ...publicCatalog(1),
+      video: { priceVersion: videoPriceVersion(1, videoCatalog), models: videoCatalog },
+    };
+  }
+  return cachedFallbackCatalog;
+}
+
 export function AdminModels() {
   const [kind, setKind] = useState<ModelKind>("image");
   const queryClient = useQueryClient();
   const markSaves = markSavesFor(queryClient, marksApi);
-  const catalogQuery = useQuery({
-    queryKey: queryKeys.catalog,
-    queryFn: async () => (await fetchBootstrap()).catalog,
-    staleTime: Infinity,
-  });
   const state = useQuery({
     queryKey: adminKeys.models,
     queryFn: async () => markSaves.fresher(await loadAdminModels()),
   });
 
-  const bothReady = Boolean(catalogQuery.data && state.data);
-  const loadError = state.error ?? catalogQuery.error;
+  const serverCatalog = state.data?.catalog;
+  const catalog =
+    serverCatalog && serverCatalog.models.length > 0
+      ? serverCatalog
+      : state.data
+        ? fallbackAdminCatalog()
+        : undefined;
+  const ready = Boolean(state.data && catalog);
+  const loadError = state.error;
 
   const models: CatalogItem[] = useMemo(() => {
-    const catalog = catalogQuery.data;
     if (!catalog) return [];
     if (kind === "image") {
       return catalog.models.map((m) => ({
@@ -85,7 +100,7 @@ export function AdminModels() {
       note: m.note,
       priceHint: videoMinPriceHint(m, catalog.markup),
     }));
-  }, [catalogQuery.data, kind]);
+  }, [catalog, kind]);
 
   return (
     <section className="flex min-w-0 flex-col gap-4" aria-label="Модели">
@@ -97,14 +112,13 @@ export function AdminModels() {
         onValueChange={(v) => setKind(v as ModelKind)}
         className="self-start"
       />
-      {!bothReady ? (
+      {!ready ? (
         loadError ? (
           <QueryLoadError
             title="Не загрузилось"
             message={loadError.message}
-            loading={state.isFetching || catalogQuery.isFetching}
+            loading={state.isFetching}
             onRetry={() => {
-              void catalogQuery.refetch();
               void state.refetch();
             }}
           />

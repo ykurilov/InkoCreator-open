@@ -1,11 +1,13 @@
 // Личные Bearer-токены клиентского MCP: генерация, хеширование SHA-256, ротация, отзыв и проверка доступа.
 import { createHash, randomBytes } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, gt, sql } from "drizzle-orm";
 import type { McpTokenCreated, McpTokenStatus } from "@shared/api/mcp-token";
 import { accessState } from "../access/index.ts";
+import { withTransaction } from "../db/client.ts";
 import { newId } from "../db/ids.ts";
-import { mcpTokens, users } from "../db/schema.ts";
+import { mcpTokens, sessions, users } from "../db/schema.ts";
 import type { AppDeps } from "../deps.ts";
+import { forbidden, unauthenticated } from "../http/errors.ts";
 
 export const TOKEN_PREFIX = "inko_";
 const TOKEN_BYTES = 32;
@@ -18,6 +20,7 @@ export type AuthenticatedMcpUser = {
   email: string;
   name: string | null;
   role: "user" | "admin";
+  accessUntil: Date | null;
 };
 
 export function hashToken(token: string): string {
@@ -97,6 +100,7 @@ export async function issueToken(
   userId: string,
   requestUrl: string,
   headers?: OriginHeaders,
+  options?: { sessionId?: string },
 ): Promise<McpTokenCreated> {
   const token = generateRawToken();
   const tokenHash = hashToken(token);
@@ -104,13 +108,43 @@ export async function issueToken(
   const now = deps.clock.now();
   const id = newId();
 
-  await deps.db
-    .insert(mcpTokens)
-    .values({ id, userId, tokenHash, prefix, createdAt: now, lastUsedAt: null })
-    .onConflictDoUpdate({
-      target: mcpTokens.userId,
-      set: { id, tokenHash, prefix, createdAt: now, lastUsedAt: null },
-    });
+  await withTransaction(deps.db, async (tx) => {
+    const [user] = await tx
+      .select({
+        id: users.id,
+        role: users.role,
+        mcpEnabled: users.mcpEnabled,
+        access: users.access,
+        accessUntil: users.accessUntil,
+      })
+      .from(users)
+      .where(eq(users.id, userId))
+      .for("update");
+    if (!user || user.access !== "active" || accessState(user, now) !== "open") {
+      throw unauthenticated();
+    }
+    if (options?.sessionId !== undefined) {
+      const [session] = await tx
+        .select({ id: sessions.id })
+        .from(sessions)
+        .where(and(eq(sessions.id, options.sessionId), eq(sessions.userId, userId), gt(sessions.expiresAt, now)))
+        .limit(1);
+      if (!session) {
+        throw unauthenticated();
+      }
+    }
+    if (user.role !== "admin" && !user.mcpEnabled) {
+      throw forbidden("Доступ к ИИ-агенту (MCP) не подключён");
+    }
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('inko_mcp_token'), hashtext(${userId}))`);
+    await tx
+      .insert(mcpTokens)
+      .values({ id, userId, tokenHash, prefix, createdAt: now, lastUsedAt: null })
+      .onConflictDoUpdate({
+        target: mcpTokens.userId,
+        set: { id, tokenHash, prefix, createdAt: now, lastUsedAt: null },
+      });
+  });
 
   return {
     token,
@@ -121,7 +155,15 @@ export async function issueToken(
 }
 
 export async function revokeToken(deps: Pick<AppDeps, "db">, userId: string): Promise<void> {
-  await deps.db.delete(mcpTokens).where(eq(mcpTokens.userId, userId));
+  await withTransaction(deps.db, async (tx) => {
+    await tx
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.id, userId))
+      .for("update");
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('inko_mcp_token'), hashtext(${userId}))`);
+    await tx.delete(mcpTokens).where(eq(mcpTokens.userId, userId));
+  });
 }
 
 export async function authenticateBearer(
@@ -140,6 +182,7 @@ export async function authenticateBearer(
       email: users.email,
       name: users.name,
       role: users.role,
+      mcpEnabled: users.mcpEnabled,
       access: users.access,
       accessUntil: users.accessUntil,
       passwordHash: users.passwordHash,
@@ -152,6 +195,7 @@ export async function authenticateBearer(
 
   const now = deps.clock.now();
   if (row.access !== "active" || row.passwordHash === null || accessState(row, now) !== "open") return null;
+  if (row.role !== "admin" && !row.mcpEnabled) return null;
 
   if (row.lastUsedAt === null || now.getTime() - row.lastUsedAt.getTime() >= LAST_USED_DEBOUNCE_MS) {
     const cutoff = new Date(now.getTime() - LAST_USED_DEBOUNCE_MS);
@@ -165,5 +209,5 @@ export async function authenticateBearer(
       );
   }
 
-  return { id: row.id, email: row.email, name: row.name, role: row.role };
+  return { id: row.id, email: row.email, name: row.name, role: row.role, accessUntil: row.accessUntil };
 }

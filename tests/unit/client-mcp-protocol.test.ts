@@ -1,6 +1,6 @@
 import sharp from "sharp";
 import { describe, expect, it, vi } from "vitest";
-import { fetchReferenceFromUrl } from "@server/client-mcp/fetch-url";
+import { detectMimeFromBuffer, fetchReferenceFromUrl } from "@server/client-mcp/fetch-url";
 import { DEFAULT_PROTOCOL_VERSION, handleMcpMessage, negotiateProtocolVersion } from "@server/client-mcp/protocol";
 import { mcpEndpointUrl, parseBearerHeader } from "@server/client-mcp/tokens";
 import { redact } from "@server/error-log/record";
@@ -104,6 +104,42 @@ describe("client-mcp protocol & security (unit)", () => {
         error: { code: -32602 },
       });
     });
+
+    it("Audit13 Task1: generate_image и generate_video имеют idempotentHint: false и явно предупреждают о clientId", async () => {
+      const res = await handleMcpMessage(JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/list" }), dummyCtx);
+      expect(res.status).toBe(200);
+      const tools = (res.body as { result: { tools: Array<{ name: string; description: string; inputSchema: { properties?: Record<string, { description?: string }> }; annotations: { idempotentHint?: boolean } }> } }).result.tools;
+      for (const toolName of ["generate_image", "generate_video"]) {
+        const tool = tools.find((t) => t.name === toolName);
+        expect(tool, toolName).toBeDefined();
+        expect(tool!.annotations.idempotentHint, `${toolName}.idempotentHint`).toBe(false);
+        expect(tool!.description, `${toolName}.description`).toMatch(/безопасных повторов.*clientId/i);
+        expect(tool!.inputSchema.properties?.clientId?.description, `${toolName}.clientId.description`).toMatch(
+          /безопасных повторов.*clientId/i,
+        );
+      }
+    });
+
+    it("Audit14B: build_character_sheet имеет idempotentHint: false и описание clientId для безопасного повтора", async () => {
+      const res = await handleMcpMessage(JSON.stringify({ jsonrpc: "2.0", id: 12, method: "tools/list" }), dummyCtx);
+      expect(res.status).toBe(200);
+      const tools = (
+        res.body as {
+          result: {
+            tools: Array<{
+              name: string;
+              description: string;
+              inputSchema: { properties?: Record<string, { description?: string }> };
+              annotations: { idempotentHint?: boolean };
+            }>;
+          };
+        }
+      ).result.tools;
+      const tool = tools.find((t) => t.name === "build_character_sheet");
+      expect(tool).toBeDefined();
+      expect(tool!.annotations.idempotentHint).toBe(false);
+      expect(tool!.inputSchema.properties?.clientId?.description).toMatch(/безопасн.*повтор.*UUID/i);
+    });
   });
 
   describe("Bearer token parsing & error-log redaction", () => {
@@ -131,11 +167,11 @@ describe("client-mcp protocol & security (unit)", () => {
     it("resolves mcpEndpointUrl using X-Forwarded-* only when trustProxy is enabled and publicBaseUrl is unset", () => {
       const headers = new Headers({
         "x-forwarded-proto": "https, http",
-        "x-forwarded-host": "studio.kurilov.cloud, internal.local",
+        "x-forwarded-host": "studio.example.com, internal.local",
       });
       expect(
         mcpEndpointUrl({ config: { trustProxy: true, publicBaseUrl: undefined } as never }, "http://127.0.0.1:3000/api/mcp-token", headers),
-      ).toBe("https://studio.kurilov.cloud/mcp");
+      ).toBe("https://studio.example.com/mcp");
       expect(
         mcpEndpointUrl({ config: { trustProxy: false, publicBaseUrl: undefined } as never }, "http://127.0.0.1:3000/api/mcp-token", headers),
       ).toBe("http://127.0.0.1:3000/mcp");
@@ -205,7 +241,7 @@ describe("client-mcp protocol & security (unit)", () => {
     });
 
     it("rejects disallowed server Content-Type (text/html, application/json, text/plain) before reading body", async () => {
-      for (const contentType of ["text/html; charset=utf-8", "application/json", "text/plain", ""]) {
+      for (const contentType of ["text/html; charset=utf-8", "application/json", "text/plain"]) {
         let pulled = false;
         let cancelled = false;
         const stream = new ReadableStream<Uint8Array>(
@@ -336,6 +372,204 @@ describe("client-mcp protocol & security (unit)", () => {
       expect(file.name).toBe("sample.png");
       expect(file.type).toBe("image/png");
       expect(file.size).toBe(png.length);
+    });
+
+    it("Audit12 Task12b: использует лимиты из shared/limits.ts (видео до 100 МБ, свыше 100 МБ — 413)", async () => {
+      const mp4Bytes = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02, 0x00]);
+      // 80 МБ (в пределах 100 МБ, но больше старого лимита 50 МБ) — Content-Length не отклоняется
+      const fetch80Mb = vi.fn(
+        async () =>
+          new Response(new Uint8Array(mp4Bytes), {
+            status: 200,
+            headers: {
+              "content-type": "video/mp4",
+              "content-length": String(80 * 1024 * 1024),
+            },
+          }),
+      );
+      const okFile = await fetchReferenceFromUrl("https://cdn.example.com/clip.mp4", { lookup: publicLookup, fetch: fetch80Mb as never });
+      expect(okFile.type).toBe("video/mp4");
+
+      // 105 МБ (> 100 МБ) — отклоняется 413
+      const fetch105Mb = vi.fn(
+        async () =>
+          new Response(new Uint8Array(mp4Bytes), {
+            status: 200,
+            headers: {
+              "content-type": "video/mp4",
+              "content-length": String(105 * 1024 * 1024),
+            },
+          }),
+      );
+      await expect(
+        fetchReferenceFromUrl("https://cdn.example.com/huge.mp4", { lookup: publicLookup, fetch: fetch105Mb as never }),
+      ).rejects.toMatchObject({ status: 413, code: "too_large" });
+    });
+
+    it("Audit12 Task12b: при application/octet-stream без расширения определяет MIME по magic bytes", async () => {
+      const samples: Array<{ name: string; bytes: Uint8Array; expectedMime: string }> = [
+        { name: "jpeg", bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), expectedMime: "image/jpeg" },
+        { name: "png", bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]), expectedMime: "image/png" },
+        { name: "webp", bytes: Buffer.from("RIFF\x24\x00\x00\x00WEBPVP8 ", "latin1"), expectedMime: "image/webp" },
+        { name: "gif", bytes: Buffer.from("GIF89a\x01\x00\x01\x00", "latin1"), expectedMime: "image/gif" },
+        { name: "mp4", bytes: Buffer.from("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00", "latin1"), expectedMime: "video/mp4" },
+        { name: "mov", bytes: Buffer.from("\x00\x00\x00\x14ftypqt  \x00\x00\x02\x00", "latin1"), expectedMime: "video/quicktime" },
+        { name: "webm", bytes: new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42]), expectedMime: "video/webm" },
+        { name: "mp3-id3", bytes: Buffer.from("ID3\x03\x00\x00\x00\x00\x00\x00", "latin1"), expectedMime: "audio/mpeg" },
+        { name: "wav", bytes: Buffer.from("RIFF\x24\x00\x00\x00WAVEfmt ", "latin1"), expectedMime: "audio/wav" },
+        { name: "ogg", bytes: Buffer.from("OggS\x00\x02\x00\x00", "latin1"), expectedMime: "audio/ogg" },
+        { name: "flac", bytes: Buffer.from("fLaC\x00\x00\x00\x22", "latin1"), expectedMime: "audio/flac" },
+      ];
+
+      for (const s of samples) {
+        const fetchOctet = vi.fn(
+          async () =>
+            new Response(new Uint8Array(s.bytes), {
+              status: 200,
+              headers: { "content-type": "application/octet-stream" },
+            }),
+        );
+        const file = await fetchReferenceFromUrl("https://cdn.example.com/download?id=abc", {
+          lookup: publicLookup,
+          fetch: fetchOctet as never,
+        });
+        expect(file.type, s.name).toBe(s.expectedMime);
+      }
+    });
+
+    it("Audit13 Task7: detectMimeFromBuffer различает HEIC/M4A/MP4-бренды, а при octet-stream приоритет у явного options.mimeType", async () => {
+      const ftyp = (brand: string) => Buffer.from(`\x00\x00\x00\x18ftyp${brand}\x00\x00\x02\x00`, "latin1");
+
+      // HEIC / MIF не должны определяться как video/mp4
+      for (const brand of ["heic", "heix", "hevc", "hevx", "mif1", "msf1", "xxxx"]) {
+        expect(detectMimeFromBuffer(ftyp(brand)), brand).toBeNull();
+      }
+      // Аудио-бренды ISO BMFF
+      for (const brand of ["M4A ", "m4a ", "M4B "]) {
+        expect(detectMimeFromBuffer(ftyp(brand)), brand).toBe("audio/mp4");
+      }
+      // Известные видео-бренды MP4 / 3GP
+      for (const brand of ["isom", "iso2", "mp41", "mp42", "avc1", "mp4v", "M4V ", "3gp4", "3gp5", "3gp6", "f4v ", "dash"]) {
+        expect(detectMimeFromBuffer(ftyp(brand)), brand).toBe("video/mp4");
+      }
+
+      // При application/octet-stream явно переданный options.mimeType имеет приоритет над угадыванием по magic bytes
+      const fetchAudioMp4 = vi.fn(
+        async () =>
+          new Response(new Uint8Array(ftyp("isom")), {
+            status: 200,
+            headers: { "content-type": "application/octet-stream" },
+          }),
+      );
+      const audioFile = await fetchReferenceFromUrl("https://cdn.example.com/download?id=track", {
+        lookup: publicLookup,
+        fetch: fetchAudioMp4 as never,
+        mimeType: "audio/mp4",
+      });
+      expect(audioFile.type).toBe("audio/mp4");
+
+      // HEIC с application/octet-stream без options.mimeType получает пустой MIME (не video/mp4)
+      const fetchHeic = vi.fn(
+        async () =>
+          new Response(new Uint8Array(ftyp("heic")), {
+            status: 200,
+            headers: { "content-type": "application/octet-stream" },
+          }),
+      );
+      const heicFile = await fetchReferenceFromUrl("https://cdn.example.com/download?id=photo", {
+        lookup: publicLookup,
+        fetch: fetchHeic as never,
+      });
+      expect(heicFile.type).toBe("");
+
+      // m4a в нижнем регистре с application/octet-stream без options.mimeType → audio/mp4
+      const fetchM4a = vi.fn(
+        async () =>
+          new Response(new Uint8Array(ftyp("m4a ")), {
+            status: 200,
+            headers: { "content-type": "application/octet-stream" },
+          }),
+      );
+      const m4aFile = await fetchReferenceFromUrl("https://cdn.example.com/download?id=voice", {
+        lookup: publicLookup,
+        fetch: fetchM4a as never,
+      });
+      expect(m4aFile.type).toBe("audio/mp4");
+    });
+
+    it("Audit14B: detectMimeFromBuffer поддерживает расширенные MP4-бренды и compatible_brands, но не помечает HEIC/HEIF как video/mp4", () => {
+      const makeFtyp = (major: string, compat: string[] = [], declaredSize?: number, trailing = "") => {
+        const size = declaredSize ?? 16 + compat.length * 4;
+        const header = Buffer.alloc(4);
+        header.writeUInt32BE(size, 0);
+        return Buffer.concat([
+          header,
+          Buffer.from(`ftyp${major}\x00\x00\x02\x00${compat.join("")}${trailing}`, "latin1"),
+        ]);
+      };
+
+      // Новые видео-бренды как major_brand
+      for (const brand of ["iso3", "iso4", "iso5", "iso6", "3g2a", "3g2b", "mp71", "hvc1", "hev1", "msnv", "av01"]) {
+        expect(detectMimeFromBuffer(makeFtyp(brand)), brand).toBe("video/mp4");
+      }
+
+      // Неизвестный major_brand, но известный бренд в compatible_brands
+      expect(detectMimeFromBuffer(makeFtyp("xxxx", ["iso5", "avc1"]))).toBe("video/mp4");
+      expect(detectMimeFromBuffer(makeFtyp("xxxx", ["M4A ", "isom"]))).toBe("audio/mp4");
+      expect(detectMimeFromBuffer(makeFtyp("xxxx", ["qt  "]))).toBe("video/quicktime");
+      expect(detectMimeFromBuffer(makeFtyp("mif1", ["avif", "mif1"]))).toBe("image/avif");
+
+      // HEIC/HEIF не должны становиться video/mp4, даже если в compatible_brands есть isom/mp42
+      for (const brand of ["heic", "heix", "hevc", "hevx", "mif1", "msf1"]) {
+        expect(detectMimeFromBuffer(makeFtyp(brand, ["isom", "mp42"])), `${brand}+isom`).toBeNull();
+      }
+      expect(detectMimeFromBuffer(makeFtyp("xxxx", ["heic"]))).toBeNull();
+
+      // Не выходим за границы ftyp-бокса и лимит 64 байта
+      expect(detectMimeFromBuffer(makeFtyp("xxxx", ["yyyy"], 20, "isom"))).toBeNull();
+      const pad12 = Array.from({ length: 12 }, () => "yyyy"); // 16 + 48 = 64 байта
+      expect(detectMimeFromBuffer(makeFtyp("xxxx", [...pad12, "isom"]))).toBeNull();
+    });
+
+    it("Audit14B: fetchReferenceFromUrl разрешает ответ без Content-Type и определяет тип по magic bytes или options.mimeType", async () => {
+      const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+      const fetchNoCtJpeg = vi.fn(async () => new Response(jpegBytes, { status: 200 }));
+      const jpegFile = await fetchReferenceFromUrl("https://cdn.example.com/download?id=img", {
+        lookup: publicLookup,
+        fetch: fetchNoCtJpeg as never,
+      });
+      expect(jpegFile.type).toBe("image/jpeg");
+
+      const iso5Bytes = Buffer.from("\x00\x00\x00\x18ftypiso5\x00\x00\x02\x00isomiso6", "latin1");
+      const fetchNoCtMp4 = vi.fn(async () => new Response(new Uint8Array(iso5Bytes), { status: 200 }));
+      const mp4File = await fetchReferenceFromUrl("https://cdn.example.com/download?id=vid", {
+        lookup: publicLookup,
+        fetch: fetchNoCtMp4 as never,
+      });
+      expect(mp4File.type).toBe("video/mp4");
+
+      // При отсутствии Content-Type явный options.mimeType имеет приоритет
+      const fetchNoCtAudio = vi.fn(async () => new Response(new Uint8Array(iso5Bytes), { status: 200 }));
+      const audioFile = await fetchReferenceFromUrl("https://cdn.example.com/download?id=aud", {
+        lookup: publicLookup,
+        fetch: fetchNoCtAudio as never,
+        mimeType: "audio/mp4",
+      });
+      expect(audioFile.type).toBe("audio/mp4");
+
+      // Видео без Content-Type с Content-Length 80 МБ (до 100 МБ) не отклоняется по лимиту картинок 20 МБ
+      const fetchNoCtBigVid = vi.fn(
+        async () =>
+          new Response(new Uint8Array(iso5Bytes), {
+            status: 200,
+            headers: { "content-length": String(80 * 1024 * 1024) },
+          }),
+      );
+      const bigVid = await fetchReferenceFromUrl("https://cdn.example.com/download?id=bigvid", {
+        lookup: publicLookup,
+        fetch: fetchNoCtBigVid as never,
+      });
+      expect(bigVid.type).toBe("video/mp4");
     });
   });
 });

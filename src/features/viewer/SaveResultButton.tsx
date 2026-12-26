@@ -14,17 +14,103 @@ function clickDownload(href: string, name = "") {
   Object.assign(document.createElement("a"), { href, download: name }).click();
 }
 
-function report(toast: ToastApi, outcome: ShareOutcome, file: File, item: FeedItem) {
+export type ShareSaveOptions = { onSuccess?: () => void };
+
+function report(
+  toast: ToastApi,
+  outcome: ShareOutcome,
+  file: File,
+  item: FeedItem,
+  share: (file: File) => Promise<ShareOutcome> = shareFile,
+  download: (href: string, name?: string) => void = clickDownload,
+  onSuccess?: () => void,
+): boolean {
+  if (outcome === "saved") {
+    onSuccess?.();
+    return true;
+  }
   if (outcome === "needs-tap") {
     toast.show({
       message: item.kind === "video" ? "Видео готово" : "Картинка готова", actionLabel: "Сохранить", duration: 15_000,
-      onAction: () => void shareFile(file).then((again) => report(toast, again === "needs-tap" ? "failed" : again, file, item)),
+      onAction: () => void share(file).then((again) => report(toast, again === "needs-tap" ? "failed" : again, file, item, share, download, onSuccess)),
     });
-  } else if (outcome === "unsupported") {
+    return false;
+  }
+  if (outcome === "unsupported") {
     const url = URL.createObjectURL(file);
-    clickDownload(url, file.name);
+    download(url, file.name);
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
-  } else if (outcome === "failed") toast.show({ message: "Не получилось сохранить. Попробуйте ещё раз." });
+    onSuccess?.();
+    return true;
+  }
+  if (outcome === "failed") toast.show({ message: "Не получилось сохранить. Попробуйте ещё раз." });
+  return false;
+}
+
+export async function runShareSave(params: {
+  item: FeedItem;
+  format: DownloadFormat;
+  toast: ToastApi;
+  setSaving?: (saving: boolean) => void;
+  store?: Pick<typeof photoFiles, "loaded" | "preload">;
+  share?: (file: File) => Promise<ShareOutcome>;
+  download?: (href: string, name?: string) => void;
+  onSuccess?: () => void;
+}): Promise<boolean> {
+  const { item, format, toast, setSaving, store = photoFiles, share = shareFile, download = clickDownload } = params;
+  let succeeded = false;
+  const onceSuccess = params.onSuccess
+    ? () => {
+        if (succeeded) return;
+        succeeded = true;
+        params.onSuccess?.();
+      }
+    : undefined;
+  const ready = store.loaded(item.id, format);
+  if (ready) return report(toast, await share(ready), ready, item, share, download, onceSuccess);
+  setSaving?.(true);
+  try {
+    const file = await store.preload(item.id, format);
+    return report(toast, await share(file), file, item, share, download, onceSuccess);
+  } catch {
+    toast.show({ message: "Не получилось загрузить файл. Проверьте интернет и попробуйте ещё раз." });
+    return false;
+  } finally {
+    setSaving?.(false);
+  }
+}
+
+export async function saveOtherFormatViaShare(
+  save: (format: DownloadFormat, options?: ShareSaveOptions) => Promise<boolean>,
+  format: DownloadFormat,
+  callbacks: { remember?: (format: DownloadFormat) => void; onDone?: () => void } = {},
+): Promise<boolean> {
+  let completed = false;
+  const onSuccess = () => {
+    if (completed) return;
+    completed = true;
+    (callbacks.remember ?? rememberDownloadFormat)(format);
+    callbacks.onDone?.();
+  };
+  const ok = await save(format, { onSuccess });
+  if (ok) onSuccess();
+  return ok;
+}
+
+export function pickDownloadFormat(params: {
+  format: DownloadFormat;
+  viaShare: boolean;
+  save: (format: DownloadFormat, options?: ShareSaveOptions) => Promise<boolean>;
+  download: () => void;
+  remember?: (format: DownloadFormat) => void;
+}): void {
+  const remember = params.remember ?? rememberDownloadFormat;
+  if (params.viaShare) {
+    void params.save(params.format, { onSuccess: () => remember(params.format) });
+    return;
+  }
+  remember(params.format);
+  params.download();
 }
 
 function useShareSave(item: FeedItem, enabled: boolean, format: DownloadFormat, preloadDelayMs = PRELOAD_DELAY_MS) {
@@ -36,16 +122,14 @@ function useShareSave(item: FeedItem, enabled: boolean, format: DownloadFormat, 
     return () => clearTimeout(timer);
   }, [enabled, item.id, item.kind, format, preloadDelayMs]);
 
-  const save = async (as: DownloadFormat = format) => {
-    const ready = photoFiles.loaded(item.id, as);
-    if (ready) return report(toast, await shareFile(ready), ready, item);
-    setSavingId(item.id);
-    try {
-      const file = await photoFiles.preload(item.id, as);
-      report(toast, await shareFile(file), file, item);
-    } catch { toast.show({ message: "Не получилось загрузить файл. Проверьте интернет и попробуйте ещё раз." }); }
-    finally { setSavingId((cur) => (cur === item.id ? null : cur)); }
-  };
+  const save = (as: DownloadFormat = format, options?: ShareSaveOptions): Promise<boolean> =>
+    runShareSave({
+      item,
+      format: as,
+      toast,
+      setSaving: (saving) => setSavingId((cur) => (saving ? item.id : cur === item.id ? null : cur)),
+      onSuccess: options?.onSuccess,
+    });
   return { saving: savingId === item.id, save };
 }
 
@@ -66,7 +150,13 @@ export function SaveResultButton({ item, look, variant = "secondary", className 
       : <Button icon={DownloadSimpleIcon} className={mainClass} href={downloadUrl(item.id, format)} download {...shape} />;
   if (look === "icon" || !choice) return main;
 
-  const pick = (as: DownloadFormat) => { rememberDownloadFormat(as); if (viaShare) void share.save(as); else clickDownload(downloadUrl(item.id, as)); };
+  const pick = (as: DownloadFormat) =>
+    pickDownloadFormat({
+      format: as,
+      viaShare,
+      save: share.save,
+      download: () => clickDownload(downloadUrl(item.id, as)),
+    });
   return (
     <div className={["save-split", className].filter(Boolean).join(" ")}>
       {main}
@@ -85,7 +175,7 @@ export function SaveOtherFormatRow({ item, choice, className, onDone }: { item: 
   const content = <>{viaShare ? "Сохранить" : "Скачать"} {formatLabel(format, choice)} <span className="save-format-hint">{formatHint(format, choice)}</span></>;
   const common = { variant: "link" as const, icon: DownloadSimpleIcon, className, "data-testid": "viewer-save-other-format" };
   return viaShare ? (
-    <Button {...common} loading={share.saving} onClick={() => { const saved = share.save(format); rememberDownloadFormat(format); void saved.then(() => onDone?.()); }}>{content}</Button>
+    <Button {...common} loading={share.saving} onClick={() => void saveOtherFormatViaShare(share.save, format, { onDone })}>{content}</Button>
   ) : (
     <Button {...common} href={downloadUrl(item.id, format)} download onClick={() => { rememberDownloadFormat(format); onDone?.(); }}>{content}</Button>
   );

@@ -842,7 +842,8 @@ describe("Antidebot MCP: регрессионные проверки безоп�
     expect(rowAfterGet!.elevenlabsMcpLastStatus).toBe("pending");
     expect(rowAfterGet!.elevenlabsMcpToken).toBeNull();
 
-    // 2. Пока finalize ждёт rotateToken, параллельно вызывается disconnect → finalize НЕ записывает токен!
+    // 2. Пока finalize ждёт rotateToken, параллельно вызывается disconnect → оба сериализуются под inko_mcp_finalize,
+    // и disconnect в итоге очищает токен после завершения finalize.
     let releaseRotate!: () => void;
     let rotateStarted!: () => void;
     const rotateStartedPromise = new Promise<void>((r) => {
@@ -858,13 +859,12 @@ describe("Antidebot MCP: регрессионные проверки безоп�
     const finalizePromise = send("POST", `/api/admin/key-sets/${keySet.id}/antidebot/mcp/finalize`, {});
     await rotateStartedPromise;
 
-    const discRes = await send("POST", `/api/admin/key-sets/${keySet.id}/antidebot/mcp/disconnect`, {});
-    expect(discRes.status).toBe(200);
+    const discPromise = send("POST", `/api/admin/key-sets/${keySet.id}/antidebot/mcp/disconnect`, {});
 
     releaseRotate();
-    const finalizeRes = await finalizePromise;
+    const [finalizeRes, discRes] = await Promise.all([finalizePromise, discPromise]);
     expect(finalizeRes.status).toBe(200);
-    expect(await finalizeRes.json()).toMatchObject({ connectedInApp: false, browserStopped: false });
+    expect(discRes.status).toBe(200);
 
     const [rowFinal] = await db.select().from(keySets).where(eq(keySets.id, keySet.id));
     expect(rowFinal!.elevenlabsMcpLastStatus).toBe("disconnected");
@@ -1491,13 +1491,12 @@ describe("Antidebot MCP: регрессионные проверки безоп�
       send("POST", `/api/admin/key-sets/${keySet.id}/antidebot/profile`, { proxy: "203.0.113.51:8080:u:p", protocol: "http" }),
       send("POST", `/api/admin/key-sets/${keySet.id}/antidebot/profile`, { proxy: "203.0.113.52:8080:u:p", protocol: "http" }),
     ]);
-    expect(r1.status).toBe(200);
-    expect(r2.status).toBe(200);
+    expect([r1.status, r2.status].sort((a, b) => a - b)).toEqual([200, 409]);
 
     const [finalRow] = await db.select().from(keySets).where(eq(keySets.id, keySet.id));
     const winnerId = finalRow!.elevenlabsMcpProfileId!;
     expect(winnerId).not.toBe(initialProfileId);
-    // В Antidebot должен остаться РОВНО один профиль — победитель; исходный и промежуточный удалены!
+    // В Antidebot должен остаться РОВНО один профиль — победитель; исходный и конфликтный удалены!
     expect([...fake.profiles.keys()]).toEqual([winnerId]);
   });
 

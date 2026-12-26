@@ -365,6 +365,40 @@ describe("повтор запуска при сбое связи", () => {
     expect(JSON.parse(bodies[2]!).clientId).not.toBe(JSON.parse(bodies[0]!).clientId);
   });
 
+  it("повторный запуск (200), который уже упал — честное уведомление о возврате кредитов, а при частичном падении — про возврат за невышедшие", async () => {
+    const { LAUNCH_REPEATED_NOTICE, repeatedLaunchNotice } = await import("@/features/prompt-bar/launch");
+
+    expect(repeatedLaunchNotice([])).toBe(LAUNCH_REPEATED_NOTICE);
+    expect(repeatedLaunchNotice([{ status: "pending" }, { status: "ready" }])).toBe(LAUNCH_REPEATED_NOTICE);
+
+    const allFailed = repeatedLaunchNotice([{ status: "failed" }, { status: "failed" }]);
+    expect(allFailed).toMatch(/ошибк/i);
+    expect(allFailed).toMatch(/кредиты вернулись/i);
+    expect(allFailed).not.toMatch(/кредиты списаны/i);
+
+    const partialFailed = repeatedLaunchNotice([{ status: "ready" }, { status: "failed" }]);
+    expect(partialFailed).toMatch(/кредиты списаны один раз/i);
+    expect(partialFailed).toMatch(/вернулись/i);
+
+    const failedRepeated = () =>
+      new Response(JSON.stringify({ generation: { id: "g" }, results: [{ id: "r1", status: "failed" }], balance: 777 }), { status: 200 });
+    const { launch: launchFailed } = await setup([() => apiError(500, "internal"), failedRepeated]);
+    expect(await launchFailed()).toMatchObject({ ok: false });
+    expect(await launchFailed()).toEqual({ ok: true, notice: allFailed });
+
+    const partialRepeated = () =>
+      new Response(JSON.stringify({ generation: { id: "g" }, results: [{ id: "r1", status: "ready" }, { id: "r2", status: "failed" }], balance: 777 }), { status: 200 });
+    const { launch: launchPartial } = await setup([() => apiError(500, "internal"), partialRepeated]);
+    expect(await launchPartial()).toMatchObject({ ok: false });
+    expect(await launchPartial()).toEqual({ ok: true, notice: partialFailed });
+
+    const okRepeated = () =>
+      new Response(JSON.stringify({ generation: { id: "g" }, results: [{ id: "r1", status: "pending" }], balance: 777 }), { status: 200 });
+    const { launch: launchOk } = await setup([() => apiError(500, "internal"), okRepeated]);
+    expect(await launchOk()).toMatchObject({ ok: false });
+    expect(await launchOk()).toEqual({ ok: true, notice: LAUNCH_REPEATED_NOTICE });
+  });
+
   it("свой же повтор внутри запуска получил 200 — обычный успех без пояснений", async () => {
     const repeated = () => new Response(JSON.stringify({ generation: { id: "g" }, results: [], balance: 777 }), { status: 200 });
     const { launch } = await setup([offline, repeated]);

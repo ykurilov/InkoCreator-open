@@ -316,7 +316,6 @@ pub fn regenerate_fingerprint_with_seed(
     let mut gpu_rng = seeded_rng(seed, SALT_GPU);
     let mut cores_rng = seeded_rng(seed, SALT_CORES);
     let mut os_ver_rng = seeded_rng(seed, SALT_OS_VER);
-    let mut geo_rng = seeded_rng(seed, SALT_GEO);
 
     let (user_agent, ua_ch_platform, ua_ch_platform_version, screen, gpu) = match platform_os {
         PlatformOs::MacOs => {
@@ -397,18 +396,7 @@ pub fn regenerate_fingerprint_with_seed(
 
     let languages = locale::languages_for_locale(&resolved_locale);
 
-    let geolocation = locale::approx_coordinates_for_timezone(&tz).map(|(lat, lon)| {
-        // Apply small deterministic jitter (~±1.5 km) so profiles in the same city do not share exact GPS coordinates.
-        let d_lat = (geo_rng.next_f64() - 0.5) * 0.03;
-        let d_lon = (geo_rng.next_f64() - 0.5) * 0.03;
-        let accuracy = 20.0 + (geo_rng.next_f64() * 35.0).round();
-        GeolocationConfig {
-            latitude: ((lat + d_lat).clamp(-90.0, 90.0) * 10_000.0).round() / 10_000.0,
-            longitude: ((lon + d_lon).clamp(-180.0, 180.0) * 10_000.0).round() / 10_000.0,
-            accuracy,
-            manual: false,
-        }
-    });
+    let geolocation = geolocation_for_timezone(seed, &tz);
 
     FingerprintConfig {
         seed,
@@ -439,8 +427,25 @@ pub fn regenerate_fingerprint_with_seed(
     }
 }
 
+/// Deterministic city-level geolocation with small per-seed jitter (~±1.5 km).
+pub fn geolocation_for_timezone(seed: u32, timezone: &str) -> Option<GeolocationConfig> {
+    let mut geo_rng = seeded_rng(if seed == 0 { 1 } else { seed }, SALT_GEO);
+    locale::approx_coordinates_for_timezone(timezone).map(|(lat, lon)| {
+        let d_lat = (geo_rng.next_f64() - 0.5) * 0.03;
+        let d_lon = (geo_rng.next_f64() - 0.5) * 0.03;
+        let accuracy = 20.0 + (geo_rng.next_f64() * 35.0).round();
+        GeolocationConfig {
+            latitude: ((lat + d_lat).clamp(-90.0, 90.0) * 10_000.0).round() / 10_000.0,
+            longitude: ((lon + d_lon).clamp(-180.0, 180.0) * 10_000.0).round() / 10_000.0,
+            accuracy,
+            manual: false,
+        }
+    })
+}
+
 /// Computes a deterministic SHA-256 hex digest over the active profile persona
-/// (fingerprint + proxy + WebRTC policy + enabled extensions) to power the `needs_restart` indicator.
+/// (fingerprint + proxy including password + WebRTC policy + enabled extensions)
+/// to power the `needs_restart` indicator.
 /// Extension IDs are trimmed, de-duplicated and sorted, so their order never matters.
 pub fn compute_persona_digest(
     fp: &FingerprintConfig,
@@ -449,9 +454,17 @@ pub fn compute_persona_digest(
     extensions: &[String],
 ) -> String {
     #[derive(Serialize)]
+    struct ProxyDigestInput<'a> {
+        scheme: crate::models::ProxyScheme,
+        host: &'a str,
+        port: u16,
+        username: &'a str,
+        password: &'a str,
+    }
+    #[derive(Serialize)]
     struct PersonaDigestInput<'a> {
         fingerprint: &'a FingerprintConfig,
-        proxy: Option<&'a ProxySpec>,
+        proxy: Option<ProxyDigestInput<'a>>,
         webrtc: WebRtcPolicy,
         extensions: Vec<&'a str>,
     }
@@ -464,9 +477,17 @@ pub fn compute_persona_digest(
     normalized_extensions.sort_unstable();
     normalized_extensions.dedup();
 
+    let norm_proxy = proxy.map(|p| ProxyDigestInput {
+        scheme: p.scheme,
+        host: &p.host,
+        port: p.port,
+        username: &p.username,
+        password: p.password.expose(),
+    });
+
     let payload = serde_json::to_vec(&PersonaDigestInput {
         fingerprint: fp,
-        proxy,
+        proxy: norm_proxy,
         webrtc,
         extensions: normalized_extensions,
     })

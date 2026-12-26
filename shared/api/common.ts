@@ -41,8 +41,13 @@ export const sessionUserSchema = z.object({
   email: z.string(),
   name: z.string().nullable(),
   role: userRoleSchema,
+  mcpEnabled: z.boolean().default(false),
 });
 export type SessionUser = z.infer<typeof sessionUserSchema>;
+
+export function hasMcpAccess(user: { role: UserRole; mcpEnabled?: boolean }): boolean {
+  return user.role === "admin" || Boolean(user.mcpEnabled);
+}
 
 export const nullishTrimmed = (max: number) => z.string().trim().max(max).nullish().transform((v) => v || null);
 export const nullishIsoDate = () => z.iso.datetime({ offset: true }).nullish().transform((v) => (v ? new Date(v) : null));

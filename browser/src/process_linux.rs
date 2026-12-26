@@ -145,33 +145,46 @@ pub fn find_profile_dir_holders_in(
         .collect())
 }
 
-/// Verifies exact ownership of a Chromium launch inside `proc_root` by matching:
-/// `(canonical exe_path, --remote-debugging-port=<debug_port>, --user-data-dir=<canonical abs_path>)`.
-/// Prefers the main browser process (no `--type=` switch) when multiple processes match.
-pub fn verify_launch_owner_in(
+fn matches_launch_owner(
+    proc_info: &ProcessInfo,
+    expected_bin: &Path,
+    port_str: &str,
+    expected_dir: &Path,
+) -> bool {
+    canonicalize_or_abs(&proc_info.exe_path) == expected_bin
+        && extract_arg_value(&proc_info.argv, "--remote-debugging-port") == Some(port_str)
+        && extract_arg_value(&proc_info.argv, "--user-data-dir")
+            .is_some_and(|val| canonicalize_or_abs(Path::new(val)) == expected_dir)
+}
+
+/// Verifies exact ownership of a Chromium launch inside `proc_root`, preferring `preferred_pid`
+/// (when provided and matching as a main process without `--type=`) before scanning all processes.
+pub fn verify_launch_owner_in_preferring_pid(
     proc_root: &Path,
     binary_path: &Path,
     debug_port: u16,
     user_data_dir: &Path,
+    preferred_pid: Option<u32>,
 ) -> io::Result<Option<ProcessInfo>> {
     let expected_bin = canonicalize_or_abs(binary_path);
     let expected_dir = canonicalize_or_abs(user_data_dir);
     let port_str = debug_port.to_string();
 
+    if let Some(pid) = preferred_pid.filter(|&p| p > 0) {
+        if let Some(proc_info) = inspect_process_in(proc_root, pid) {
+            if matches_launch_owner(&proc_info, &expected_bin, &port_str, &expected_dir)
+                && extract_arg_value(&proc_info.argv, "--type").is_none()
+            {
+                return Ok(Some(proc_info));
+            }
+        }
+    }
+
     let processes = list_processes_in(proc_root)?;
     let mut fallback_match: Option<ProcessInfo> = None;
 
     for proc_info in processes {
-        if canonicalize_or_abs(&proc_info.exe_path) != expected_bin {
-            continue;
-        }
-        if extract_arg_value(&proc_info.argv, "--remote-debugging-port") != Some(port_str.as_str())
-        {
-            continue;
-        }
-        let dir_matches = extract_arg_value(&proc_info.argv, "--user-data-dir")
-            .is_some_and(|val| canonicalize_or_abs(Path::new(val)) == expected_dir);
-        if !dir_matches {
+        if !matches_launch_owner(&proc_info, &expected_bin, &port_str, &expected_dir) {
             continue;
         }
 
@@ -187,10 +200,39 @@ pub fn verify_launch_owner_in(
     Ok(fallback_match)
 }
 
+/// Verifies exact ownership of a Chromium launch inside `proc_root` by matching:
+/// `(canonical exe_path, --remote-debugging-port=<debug_port>, --user-data-dir=<canonical abs_path>)`.
+/// Prefers the main browser process (no `--type=` switch) when multiple processes match.
+pub fn verify_launch_owner_in(
+    proc_root: &Path,
+    binary_path: &Path,
+    debug_port: u16,
+    user_data_dir: &Path,
+) -> io::Result<Option<ProcessInfo>> {
+    verify_launch_owner_in_preferring_pid(proc_root, binary_path, debug_port, user_data_dir, None)
+}
+
 /// Finds all running Linux processes whose `argv` holds `--user-data-dir=<abs_path>`.
 #[cfg(target_os = "linux")]
 pub fn find_profile_dir_holders(user_data_dir: &Path) -> io::Result<Vec<ProcessInfo>> {
     find_profile_dir_holders_in(Path::new(PROC_ROOT), user_data_dir)
+}
+
+/// Verifies exact ownership of a Linux Chromium launch via `/proc`, preferring `preferred_pid`.
+#[cfg(target_os = "linux")]
+pub fn verify_launch_owner_preferring_pid(
+    binary_path: &Path,
+    debug_port: u16,
+    user_data_dir: &Path,
+    preferred_pid: Option<u32>,
+) -> io::Result<Option<ProcessInfo>> {
+    verify_launch_owner_in_preferring_pid(
+        Path::new(PROC_ROOT),
+        binary_path,
+        debug_port,
+        user_data_dir,
+        preferred_pid,
+    )
 }
 
 /// Verifies exact ownership of a Linux Chromium launch via `/proc`.
@@ -200,7 +242,7 @@ pub fn verify_launch_owner(
     debug_port: u16,
     user_data_dir: &Path,
 ) -> io::Result<Option<ProcessInfo>> {
-    verify_launch_owner_in(Path::new(PROC_ROOT), binary_path, debug_port, user_data_dir)
+    verify_launch_owner_preferring_pid(binary_path, debug_port, user_data_dir, None)
 }
 
 /// Re-export `send_sigkill` for symmetry with `process_macos`.
@@ -284,6 +326,33 @@ mod tests {
             .unwrap()
             .expect("main owner");
         assert_eq!(owner.pid, 102);
+
+        // PID 105: second main-looking process (e.g. pre-exec fork); preferred_pid=105 must win when valid
+        let p105 = proc_root.join("105");
+        fs::create_dir_all(&p105).unwrap();
+        symlink(&bin, p105.join("exe")).unwrap();
+        fs::write(p105.join("cmdline"), cmd102.as_bytes()).unwrap();
+        let preferred = verify_launch_owner_in_preferring_pid(
+            &proc_root,
+            &bin,
+            9500,
+            &profile_dir,
+            Some(105),
+        )
+        .unwrap()
+        .expect("preferred owner");
+        assert_eq!(preferred.pid, 105);
+        // Non-existent preferred PID falls back cleanly to scanning
+        let fallback = verify_launch_owner_in_preferring_pid(
+            &proc_root,
+            &bin,
+            9500,
+            &profile_dir,
+            Some(9999),
+        )
+        .unwrap()
+        .expect("fallback owner");
+        assert!(fallback.pid == 102 || fallback.pid == 105);
 
         let wrong_port = verify_launch_owner_in(&proc_root, &bin, 9501, &profile_dir).unwrap();
         assert!(wrong_port.is_none());

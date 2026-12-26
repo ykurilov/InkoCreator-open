@@ -1,5 +1,5 @@
 // Пиксели точных правок «Редактора»: кадр, цвет, рецепт 018 и сводка «Авто».
-import sharp, { type Sharp } from "sharp";
+import sharp, { type OutputInfo, type Sharp } from "sharp";
 import { applyColor, autoColor, colorStats, isNeutralColor, normalizeColor, type ColorPixels, type ColorSettings, type ColorStats } from "@shared/color";
 import type { CropFrame, CropSize } from "@shared/crop";
 import type { AreaMaskImages } from "@shared/photo-edit/masks";
@@ -47,6 +47,18 @@ function inRecipeTurn<T>(work: () => Promise<T>): Promise<T> {
   return run;
 }
 
+async function decodeRaw(pipeline: Sharp): Promise<{ raw: Buffer; width: number; height: number; channels: 3 | 4 }> {
+  let raw: Buffer;
+  let info: OutputInfo;
+  try {
+    ({ data: raw, info } = await pipeline.toColourspace("srgb").raw({ depth: "uchar" }).toBuffer({ resolveWithObject: true }));
+  } catch {
+    throw new EditImageError("Файл не читается как картинка");
+  }
+  if (info.channels !== 3 && info.channels !== 4) throw new EditImageError("Неожиданные каналы");
+  return { raw, width: info.width, height: info.height, channels: info.channels };
+}
+
 export async function editImageFile(data: Buffer, edit: ImageEdit): Promise<EditedImage> {
   const size = await imageSizeOf(data);
   const { frame } = edit;
@@ -60,7 +72,12 @@ export async function editImageFile(data: Buffer, edit: ImageEdit): Promise<Edit
       && frame.left + frame.width <= size.width && frame.top + frame.height <= size.height;
     if (!fits) throw new EditImageError("Кадр выходит за картинку");
   }
-  const format = (await openImage(data).metadata()).format === "jpeg" ? "jpeg" : "png";
+  let format: "png" | "jpeg";
+  try {
+    format = (await openImage(data).metadata()).format === "jpeg" ? "jpeg" : "png";
+  } catch {
+    throw new EditImageError("Файл не читается как картинка");
+  }
   const notes = normal?.annotations;
   const encode = async (pipeline: Sharp): Promise<EditedImage> => {
     const overlay = annotationOverlay(notes, size, frame ?? { left: 0, top: 0, ...size });
@@ -70,34 +87,43 @@ export async function editImageFile(data: Buffer, edit: ImageEdit): Promise<Edit
     return { data: file, width: info.width, height: info.height, format };
   };
   const maybeQueued = (work: () => Promise<EditedImage>) => (notes ? inRecipeTurn(work) : work());
+  let pipeline: Sharp;
   try {
-    let pipeline = openImage(data).rotate();
-    if (recipe) {
-      return await inRecipeTurn(async () => {
-        const { data: raw, info } = await pipeline.toColourspace("srgb").raw({ depth: "uchar" }).toBuffer({ resolveWithObject: true });
-        if (info.channels !== 3 && info.channels !== 4) throw new EditImageError("Неожиданные каналы");
-        const buf = keptBuffer("source", raw.length);
-        new Uint8Array(buf, 0, raw.length).set(raw);
-        const region = frame ?? { width: info.width, height: info.height };
-        const out = await renderRecipe(
-          { buffer: buf, width: info.width, height: info.height, channels: info.channels },
-          recipe, frame, edit.areas ?? {}, keptBuffer("frame", region.width * region.height * info.channels),
-        );
-        return encode(sharp(Buffer.from(out.buffer, 0, out.width * out.height * out.channels), { raw: { width: out.width, height: out.height, channels: out.channels } }));
-      });
-    }
-    if (frame) pipeline = pipeline.extract(frame);
-    if (!color) return await maybeQueued(() => encode(pipeline.keepIccProfile()));
-    return await maybeQueued(async () => {
-      const { data: raw, info } = await pipeline.toColourspace("srgb").raw({ depth: "uchar" }).toBuffer({ resolveWithObject: true });
-      if (info.channels !== 3 && info.channels !== 4) throw new EditImageError("Неожиданные каналы");
-      applyColor({ data: raw, width: info.width, height: info.height, channels: info.channels }, color, { unit: Math.max(info.width, info.height) });
-      return encode(sharp(raw, { raw: { width: info.width, height: info.height, channels: info.channels } }));
-    });
-  } catch (error) {
-    if (error instanceof EditImageError) throw error;
+    pipeline = openImage(data).rotate();
+  } catch {
     throw new EditImageError("Файл не читается как картинка");
   }
+  if (recipe) {
+    return inRecipeTurn(async () => {
+      const { raw, width, height, channels } = await decodeRaw(pipeline);
+      const buf = keptBuffer("source", raw.length);
+      new Uint8Array(buf, 0, raw.length).set(raw);
+      const region = frame ?? { width, height };
+      const out = await renderRecipe(
+        { buffer: buf, width, height, channels },
+        recipe, frame, edit.areas ?? {}, keptBuffer("frame", region.width * region.height * channels),
+      );
+      return encode(sharp(Buffer.from(out.buffer, 0, out.width * out.height * out.channels), { raw: { width: out.width, height: out.height, channels: out.channels } }));
+    });
+  }
+  if (frame) pipeline = pipeline.extract(frame);
+  if (!color) {
+    return maybeQueued(async () => {
+      try {
+        return await encode(pipeline.keepIccProfile());
+      } catch (error) {
+        if (error instanceof EditImageError) throw error;
+        const check = frame ? openImage(data).rotate().extract(frame) : openImage(data).rotate();
+        await decodeRaw(check);
+        throw error;
+      }
+    });
+  }
+  return maybeQueued(async () => {
+    const { raw, width, height, channels } = await decodeRaw(pipeline);
+    applyColor({ data: raw, width, height, channels }, color, { unit: Math.max(width, height) });
+    return encode(sharp(raw, { raw: { width, height, channels } }));
+  });
 }
 
 export async function colorSummaryOf(data: Buffer): Promise<{ stats: ColorStats; auto: ColorSettings }> {

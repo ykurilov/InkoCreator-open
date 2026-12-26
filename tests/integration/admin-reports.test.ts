@@ -82,6 +82,25 @@ describe("GET /api/admin/users: фильтры и сортировка", () => {
     expect(emails((await listUsers("query=r.test&sort=email_asc")).users)[0]).toBe("anna@r.test");
   });
 
+  it("пагинация через offset и limit: стабильный обход всех страниц без пропусков и дублей", async () => {
+    const p1 = await listUsers("query=r.test&sort=email_asc&limit=2&offset=0");
+    const p2 = await listUsers("query=r.test&sort=email_asc&limit=2&offset=2");
+    const p3 = await listUsers("query=r.test&sort=email_asc&limit=2&offset=4");
+    expect(p1.total).toBe(5);
+    expect(p1.limit).toBe(2);
+    expect(emails(p1.users)).toEqual(["anna@r.test", "boris@r.test"]);
+    expect(emails(p2.users)).toEqual(["dina@r.test", "gleb@r.test"]);
+    expect(emails(p3.users)).toEqual(["vera@r.test"]);
+
+    const pastEnd = await listUsers("query=r.test&sort=email_asc&offset=200");
+    expect(pastEnd.users).toEqual([]);
+    expect(pastEnd.total).toBe(5);
+    expect(pastEnd.limit).toBe(200);
+
+    expect((await seeded.send("GET", "/api/admin/users?offset=-1")).status).toBe(422);
+    expect((await seeded.send("GET", "/api/admin/users?offset=abc")).status).toBe(422);
+  });
+
   it("неизвестное значение фильтра — 422; убранные фильтры тоже не принимаются", async () => {
     expect((await seeded.send("GET", "/api/admin/users?access=gold")).status).toBe(422);
     expect((await seeded.send("GET", "/api/admin/users?sort=random")).status).toBe(422);
@@ -104,9 +123,9 @@ describe("выгрузки CSV", () => {
 
   it("пользователи — с текущими фильтрами и сортировкой, по-русски, через точку с запятой", async () => {
     const lines = await csvLines(await seeded.send("GET", "/api/admin/users.csv?query=r.test&access=active&sort=balance_desc"));
-    expect(lines[0]).toBe("Почта;Имя;Доступ;Роль;Баланс, кредиты;Из них со сроком;Зарегистрирован;Последний вход");
+    expect(lines[0]).toBe("Почта;Имя;Доступ;Роль;Баланс, кредиты;Из них со сроком;Зарегистрирован;Последний вход;Доступ до");
     expect(lines).toHaveLength(4);
-    expect(lines[1]).toMatch(/^vera@r\.test;'=HYPERLINK\(1\);Активен;Пользователь;900;0;\d{2}\.\d{2}\.\d{4} \d{2}:\d{2};$/);
+    expect(lines[1]).toMatch(/^vera@r\.test;'=HYPERLINK\(1\);Активен;Пользователь;900;0;\d{2}\.\d{2}\.\d{4} \d{2}:\d{2};;$/);
     expect(lines[2]).toMatch(/^anna@r\.test;Анна;Активен;Пользователь;400;100;/);
     expect(lines[3]).toMatch(/^boris@r\.test;;Активен;Пользователь;50;0;/);
   });
@@ -178,6 +197,17 @@ describe("GET /api/admin/users и CSV: фильтры keySetId, access=expired/a
     const expText = new TextDecoder().decode(new Uint8Array(await csvExpired.arrayBuffer()).slice(3));
     const expLines = expText.slice(0, -2).split("\r\n");
     expect(expLines).toHaveLength(2);
-    expect(expLines[1]).toContain(`${marker}-expired@f.test`);
+    const expCols = expLines[1]!.split(";");
+    expect(expCols[0]).toBe(`${marker}-expired@f.test`);
+    expect(expCols[2]).toBe("Доступ истёк");
+    expect(expCols[8]).toBe("09.12.2026 12:00");
+
+    // Активный со сроком и бессрочный в CSV
+    const activeColsNone = lines[1]!.split(";");
+    expect(activeColsNone[2]).toBe("Активен");
+    expect(activeColsNone[8]).toBe("");
+    const activeColsWithDate = lines[2]!.split(";");
+    expect(activeColsWithDate[2]).toBe("Активен");
+    expect(activeColsWithDate[8]).toBe("15.12.2026 12:00");
   });
 });

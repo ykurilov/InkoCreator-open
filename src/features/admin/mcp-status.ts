@@ -3,15 +3,22 @@ import type { ChipTone } from "@ykurilov/ds-react";
 import type { AdminKeySet, AntidebotMcpStatusResponse, KeySetsResponse } from "@shared/api/key-sets";
 import { adminKeys } from "./admin-api";
 
-export const MCP_PENDING_TTL_MS = 10 * 60_000;
+/** Согласован с `PENDING_STALE_MS` на сервере (`server/antidebot/keepalive.ts`). */
+export const MCP_PENDING_TTL_MS = 15 * 60_000;
 export type McpStateKind = "connected" | "pending" | "quarantined" | "broken" | "idle";
 export type McpConnectionView = { kind: McpStateKind; label: string; tone: ChipTone; isRecovery: boolean };
 
 const MCP_ERROR_STATUSES = new Set(["error", "quarantined", "expired", "failed"]);
 
-export function mcpConnectionView(keySet: AdminKeySet, polling: boolean): McpConnectionView {
+export function mcpConnectionView(keySet: AdminKeySet, polling: boolean, nowMs = Date.now()): McpConnectionView {
   const status = keySet.elevenlabsMcpLastStatus;
-  if (polling || status === "pending") return { kind: "pending", label: "Ждём подтверждения в браузере", tone: "live", isRecovery: false };
+  if (polling) return { kind: "pending", label: "Ждём подтверждения в браузере", tone: "live", isRecovery: false };
+  if (status === "pending") {
+    if (mcpPendingDeadline(keySet, nowMs) !== null) {
+      return { kind: "pending", label: "Ждём подтверждения в браузере", tone: "live", isRecovery: false };
+    }
+    return { kind: "broken", label: "Подтверждение истекло", tone: "danger", isRecovery: true };
+  }
   if (status === "quarantined") return { kind: "quarantined", label: "Прокси недоступен", tone: "danger", isRecovery: true };
   const broken =
     status === "error" || status === "expired" || status === "failed" ||
@@ -42,8 +49,8 @@ export const splitCreditsPair = (totalCredits: number): [number, number] => {
   return [first, totalCredits - first];
 };
 
-export function isKeySetProblematic(keySet: AdminKeySet): boolean {
-  const view = mcpConnectionView(keySet, false);
+export function isKeySetProblematic(keySet: AdminKeySet, nowMs = Date.now()): boolean {
+  const view = mcpConnectionView(keySet, false, nowMs);
   return keySet.keyUnreadable || view.kind === "broken" || view.kind === "quarantined";
 }
 
@@ -113,6 +120,56 @@ export function mcpPendingDeadline(keySet: AdminKeySet, nowMs = Date.now()): num
   if (!Number.isFinite(startedAt)) return null;
   const deadline = startedAt + MCP_PENDING_TTL_MS;
   return nowMs < deadline ? deadline : null;
+}
+
+export type KeySetExpansionState = {
+  expandedIds: ReadonlySet<string>;
+  appliedAutoKeys: ReadonlySet<string>;
+};
+
+export function createKeySetExpansionState(): KeySetExpansionState {
+  return { expandedIds: new Set(), appliedAutoKeys: new Set() };
+}
+
+export function syncKeySetExpansion(
+  state: KeySetExpansionState,
+  sets: readonly AdminKeySet[],
+  targetSetId: string | null,
+  nowMs = Date.now(),
+): KeySetExpansionState {
+  const triggers: Array<{ id: string; key: string }> = [];
+  if (targetSetId) {
+    triggers.push({ id: targetSetId, key: `target:${targetSetId}` });
+  }
+  for (const set of sets) {
+    if (mcpPendingDeadline(set, nowMs) !== null) {
+      triggers.push({ id: set.id, key: `pending:${set.id}:${set.elevenlabsMcpCheckedAt ?? set.updatedAt}` });
+    }
+  }
+  const fresh = triggers.filter((trigger) => !state.appliedAutoKeys.has(trigger.key));
+  if (fresh.length === 0) return state;
+
+  const expandedIds = new Set(state.expandedIds);
+  const appliedAutoKeys = new Set(state.appliedAutoKeys);
+  for (const trigger of fresh) {
+    expandedIds.add(trigger.id);
+    appliedAutoKeys.add(trigger.key);
+  }
+  return { expandedIds, appliedAutoKeys };
+}
+
+export function toggleKeySetExpanded(state: KeySetExpansionState, id: string): KeySetExpansionState {
+  const expandedIds = new Set(state.expandedIds);
+  if (expandedIds.has(id)) expandedIds.delete(id);
+  else expandedIds.add(id);
+  return { expandedIds, appliedAutoKeys: state.appliedAutoKeys };
+}
+
+export function expandKeySet(state: KeySetExpansionState, id: string): KeySetExpansionState {
+  if (state.expandedIds.has(id)) return state;
+  const expandedIds = new Set(state.expandedIds);
+  expandedIds.add(id);
+  return { expandedIds, appliedAutoKeys: state.appliedAutoKeys };
 }
 
 export type McpPollStepOutcome =

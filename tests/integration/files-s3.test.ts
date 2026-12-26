@@ -145,12 +145,12 @@ describe("GET /files/<key> из бакета", () => {
     expect(storageFor(config)).toBe(storageFor(config));
   });
 
-  it("картинка: 200, тип, кэш навсегда", async () => {
+  it("картинка по подписанной ссылке: 200, тип, Cache-Control: private, no-store", async () => {
     const saved = await saveResultImage(config, { userId: crypto.randomUUID(), resultId: crypto.randomUUID(), data: await tinyPng() });
     const response = await app.request(signedUrl(config, saved.thumbKey));
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("image/webp");
-    expect(response.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect((await response.arrayBuffer()).byteLength).toBe(Number(response.headers.get("content-length")));
   });
 

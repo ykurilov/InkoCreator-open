@@ -1,5 +1,5 @@
 import { REFERENCE_LIMITS, VIDEO_REFERENCE_LIMITS } from "@shared/limits";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Db, Tx } from "../db/client.ts";
 import { references } from "../db/schema.ts";
 import type { AppDeps } from "../deps.ts";
@@ -31,7 +31,10 @@ export class UploadsFullError extends HttpError {
 }
 
 async function usedBytes(db: Db | Tx, userId: string): Promise<number> {
-  const [row] = await db.select({ bytes: sql<string>`coalesce(sum(${references.bytes}), 0)` }).from(references).where(and(eq(references.userId, userId), eq(references.source, "upload")));
+  const [row] = await db
+    .select({ bytes: sql<string>`coalesce(sum(${references.bytes}), 0)` })
+    .from(references)
+    .where(and(eq(references.userId, userId), eq(references.source, "upload"), isNull(references.removedAt)));
   return Number(row?.bytes ?? 0);
 }
 
@@ -48,7 +51,7 @@ export async function assertUploadsNotFullBeforeParse(deps: Pick<AppDeps, "db" |
       hasHashed: sql<boolean>`coalesce(bool_or(${references.contentHash} IS NOT NULL), false)`,
     })
     .from(references)
-    .where(and(eq(references.userId, userId), eq(references.source, "upload")));
+    .where(and(eq(references.userId, userId), eq(references.source, "upload"), isNull(references.removedAt)));
   const used = Number(row?.bytes ?? 0);
   if (used < deps.config.referenceUploadsMaxBytes) return;
   if (!row?.hasHashed || (contentLength !== null && contentLength > MAX_REFERENCE_MULTIPART_BYTES)) {
@@ -56,8 +59,12 @@ export async function assertUploadsNotFullBeforeParse(deps: Pick<AppDeps, "db" |
   }
 }
 
-export async function assertRoomForUpload(deps: Pick<AppDeps, "config">, tx: Tx, userId: string, adding: number): Promise<void> {
+export async function lockUserUploads(tx: Tx, userId: string): Promise<void> {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`reference-uploads:${userId}`}, 0))`);
+}
+
+export async function assertRoomForUpload(deps: Pick<AppDeps, "config">, tx: Tx, userId: string, adding: number): Promise<void> {
+  await lockUserUploads(tx, userId);
   const used = await usedBytes(tx, userId);
   if (used + adding > deps.config.referenceUploadsMaxBytes) throw new UploadsFullError(used, deps.config.referenceUploadsMaxBytes, adding);
 }

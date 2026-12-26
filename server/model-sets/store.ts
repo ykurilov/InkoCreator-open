@@ -1,16 +1,19 @@
 // «Мои модели»: пользовательские наборы, стартовый набор и новинки админа.
 import { and, eq, getTableColumns, isNotNull, sql, type SQL } from "drizzle-orm";
 import type { AdminModelsDto, AdminModelsKind } from "@shared/api/model-sets";
-import { MODELS } from "@shared/catalog";
+import { MODELS, publicCatalog } from "@shared/catalog";
 import {
   applyOp, byFrequency, filterKnown, mergeNovelties, MODEL_KINDS, noveltyUntil, seedSet, USAGE_WINDOW,
   type ModelKind, type ModelSet, type ModelSetOp, type ModelSetsDto, type ModelUsage, type OrderMode,
 } from "@shared/model-sets";
 import { videoCatalog } from "@shared/video-models";
+import { videoPriceVersion } from "@shared/video-pricing";
 import { withTransaction, type Db, type Tx } from "../db/client.ts";
 import { catalogModelMarks, userModelSets } from "../db/schema.ts";
 import type { AppDeps } from "../deps.ts";
+import { providerCatalog } from "../generation/provider-catalog.ts";
 import { HttpError, invalid } from "../http/errors.ts";
+import { loadServiceSettings } from "../service-settings/index.ts";
 
 const KNOWN: Record<ModelKind, string[]> = {
   image: MODELS.map((m) => m.id),
@@ -121,8 +124,16 @@ const adminKind = (marks: AdminMarks, kind: ModelKind): AdminModelsKind => ({
 });
 
 export async function adminState(deps: Pick<AppDeps, "db">): Promise<AdminModelsDto> {
-  const marks = await loadAdminMarks(deps.db);
-  return { image: adminKind(marks, "image"), video: adminKind(marks, "video") };
+  const [marks, settings] = await Promise.all([loadAdminMarks(deps.db), loadServiceSettings(deps.db)]);
+  const raw = providerCatalog({ elevenlabs: { prices: settings.elevenlabsPrices } });
+  return {
+    image: adminKind(marks, "image"),
+    video: adminKind(marks, "video"),
+    catalog: {
+      ...publicCatalog(1, raw),
+      video: { priceVersion: videoPriceVersion(1, raw.video), models: raw.video },
+    },
+  };
 }
 
 async function beginMarksWrite(tx: Tx, kind: ModelKind, revision: number | null | undefined): Promise<SQL> {

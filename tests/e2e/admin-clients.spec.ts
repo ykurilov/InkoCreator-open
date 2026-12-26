@@ -27,7 +27,7 @@ test("админ: набор ключей → клиент с курсом, ср
   await keyDialog.getByRole("button", { name: "Создать" }).click();
   const card = page.getByTestId("admin-key-set").filter({ hasText: setName });
   await expect(card).toContainText("Не подключён");
-  await expect(card).toContainText("Мест занято: 0 из 2");
+  await expect(card).toContainText("Мест: 0 из 2");
 
   // Клиент: набор, курс ×2, доступ на месяц, 100 000 кредитов, которые сгорят через 10 дней.
   await page.goto("/admin");
@@ -259,4 +259,311 @@ test("админ: карточка клиента по прямому URL /admin
 
   await page.reload();
   await expect(details).toContainText("Заблокирован");
+});
+
+test("админ: свежие данные карточки обновляют нетронутые поля и не откатывают чужие правки при сохранении имени", async ({ page }) => {
+  const unique = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const clientEmail = `stale-${unique}@test.local`;
+  await page.request.post("/api/test/login", { data: { email: `admin-${unique}@test.local`, role: "admin" } });
+
+  const setARes = await page.request.post("/api/admin/key-sets", { data: { name: `SetA-${unique}` } });
+  const setBRes = await page.request.post("/api/admin/key-sets", { data: { name: `SetB-${unique}` } });
+  expect(setARes.status()).toBe(201);
+  expect(setBRes.status()).toBe(201);
+  const setAId = ((await setARes.json()) as { keySet: { id: string } }).keySet.id;
+  const setBId = ((await setBRes.json()) as { keySet: { id: string } }).keySet.id;
+
+  const initialDay = dayText(10);
+  const freshDay = dayText(20);
+  const created = await page.request.post("/api/admin/users", {
+    data: {
+      email: clientEmail,
+      password: "пароль-клиента-1",
+      name: "Старое имя",
+      keySetId: setAId,
+      creditCurrency: "RUB",
+      creditScale: 0.002,
+      accessUntil: `${initialDay}T12:00:00.000Z`,
+    },
+  });
+  expect(created.status()).toBe(201);
+  const userId = ((await created.json()) as { user: { id: string } }).user.id;
+
+  // Загружаем список, чтобы в кэше оказался старый снимок клиента.
+  await page.goto(`/admin?query=${encodeURIComponent(clientEmail)}`);
+  const row = page.getByTestId("admin-user-row").filter({ hasText: clientEmail });
+  await expect(row).toBeVisible();
+
+  // Второй админ в фоне меняет набор, валюту, курс и срок доступа.
+  const remotePatch = await page.request.patch(`/api/admin/users/${userId}`, {
+    data: {
+      keySetId: setBId,
+      creditCurrency: "EUR",
+      creditScale: 2,
+      accessUntil: `${freshDay}T14:30:00.000Z`,
+    },
+  });
+  expect(remotePatch.status()).toBe(200);
+
+  // Первый админ открывает карточку из кэша списка и дожидается свежего GET.
+  const freshGet = page.waitForResponse((r) => r.request().method() === "GET" && r.url().endsWith(`/api/admin/users/${userId}`) && r.ok());
+  await row.getByRole("link", { name: clientEmail }).click();
+  await freshGet;
+
+  const details = page.getByTestId("admin-user-details");
+  const profile = details.getByTestId("admin-client-profile");
+  const access = details.getByTestId("admin-access-until");
+
+  // Нетронутые поля синхронизировались со свежими данными.
+  await expect(profile.getByLabel("Набор ключей")).toHaveValue(setBId);
+  await expect(profile.getByLabel("Валюта клиента")).toHaveValue("EUR");
+  await expect(profile.getByLabel("Кредитов за 1")).toHaveValue("0,5");
+  await expect(access.getByLabel("До какого дня")).toHaveValue(freshDay);
+
+  // Правим только имя и сохраняем: PATCH отправляет только name и не откатывает чужие правки.
+  await profile.getByLabel("Имя").fill("Новое имя");
+  const patchReq = page.waitForRequest((r) => r.method() === "PATCH" && r.url().endsWith(`/api/admin/users/${userId}`));
+  const patchRes = page.waitForResponse((r) => r.request().method() === "PATCH" && r.url().endsWith(`/api/admin/users/${userId}`) && r.ok());
+  await profile.getByRole("button", { name: "Сохранить" }).click();
+  const sentBody = (await patchReq).postDataJSON() as Record<string, unknown>;
+  await patchRes;
+  expect(sentBody).toEqual({ name: "Новое имя" });
+
+  await page.reload();
+  await expect(profile.getByLabel("Имя")).toHaveValue("Новое имя");
+  await expect(profile.getByLabel("Набор ключей")).toHaveValue(setBId);
+  await expect(profile.getByLabel("Валюта клиента")).toHaveValue("EUR");
+  await expect(profile.getByLabel("Кредитов за 1")).toHaveValue("0,5");
+});
+
+test("админ: пагинация клиентов не перескакивает за последнюю страницу при двойном клике и честно показывает диапазон при blue/green без offset", async ({ page }) => {
+  const unique = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  await page.request.post("/api/test/login", { data: { email: `admin-pag-${unique}@test.local`, role: "admin" } });
+
+  const makeUser = (index: number) => ({
+    id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+    email: `u${index}-${unique}@test.local`,
+    name: `Клиент ${index}`,
+    access: "active" as const,
+    role: "user" as const,
+    balance: 100,
+    expiring: { amount: 0, expiresAt: null },
+    accessUntil: null,
+    hasPassword: true,
+    lastSeenAt: null,
+    createdAt: "2026-12-20T10:00:00.000Z",
+    keySetId: null,
+    priceMarkup: null,
+    creditCurrency: null,
+    creditScale: null,
+  });
+
+  const page1Users = Array.from({ length: 200 }, (_, i) => makeUser(i + 1));
+  const page2Users = [makeUser(201)];
+  let releasePage2: (() => void) | null = null;
+  let page2Started: (() => void) | null = null;
+  const page2Requested = new Promise<void>((resolve) => { page2Started = resolve; });
+  let omitOffset = false;
+
+  await page.route("**/api/admin/users**", async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (url.pathname !== "/api/admin/users" || req.method() !== "GET") {
+      await route.continue();
+      return;
+    }
+    const reqOffset = Number(url.searchParams.get("offset") ?? "0");
+    if (omitOffset) {
+      // Имитация старой копии при blue/green: проигнорировала offset и вернула первую страницу без поля offset.
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ users: page1Users, total: 201, limit: 200 }),
+      });
+      return;
+    }
+    if (reqOffset >= 200) {
+      page2Started?.();
+      await new Promise<void>((resolve) => { releasePage2 = resolve; });
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ users: page2Users, total: 201, limit: 200, offset: 200 }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ users: page1Users, total: 201, limit: 200, offset: 0 }),
+    });
+  });
+
+  await page.goto("/admin");
+  const nav = page.getByTestId("admin-users-pagination");
+  const prevBtn = nav.getByRole("button", { name: "← Назад" });
+  const nextBtn = nav.getByRole("button", { name: "Вперёд →" });
+  await expect(nav).toContainText("Страница 1 из 2");
+  await expect(prevBtn).toBeDisabled();
+  await expect(nextBtn).toBeEnabled();
+
+  // Жмём «Вперёд →»: пока грузится вторая страница (keepPreviousData), обе кнопки заблокированы и на 3-ю страницу не перескочить.
+  await nextBtn.click();
+  await page2Requested;
+  await expect(nav).toContainText("Страница 2 из 2");
+  await expect(nextBtn).toBeDisabled();
+  await expect(prevBtn).toBeDisabled();
+
+  // Отпускаем ответ второй страницы.
+  releasePage2!();
+  await expect(page.getByTestId("admin-users-count")).toHaveText("Показаны 201–201 из 201");
+  await expect(nav).toContainText("Страница 2 из 2");
+  await expect(prevBtn).toBeEnabled();
+  await expect(nextBtn).toBeDisabled();
+
+  // Blue/green: старая копия не поддержала offset и вернула первую страницу без поля offset → показываем честные 1–200, не 201–400.
+  omitOffset = true;
+  await page.goto("/admin?page=2");
+  await expect(page.getByTestId("admin-users-count")).toHaveText("Показаны 1–200 из 201");
+  await expect(nav).toContainText("Страница 1 из 2");
+  await expect(prevBtn).toBeDisabled();
+});
+
+test("админ: исчезнувшая страница клиентов автоматически переводит на последнюю существующую страницу и обновляет URL", async ({ page }) => {
+  const unique = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  await page.request.post("/api/test/login", { data: { email: `admin-shrink-${unique}@test.local`, role: "admin" } });
+
+  const makeUser = (index: number) => ({
+    id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+    email: `shrink-${index}-${unique}@test.local`,
+    name: `Клиент ${index}`,
+    access: "active" as const,
+    role: "user" as const,
+    balance: 100,
+    expiring: { amount: 0, expiresAt: null },
+    accessUntil: null,
+    hasPassword: true,
+    lastSeenAt: null,
+    createdAt: "2026-12-20T10:00:00.000Z",
+    keySetId: null,
+    priceMarkup: null,
+    creditCurrency: null,
+    creditScale: null,
+  });
+
+  const page2Users = Array.from({ length: 200 }, (_, i) => makeUser(201 + i));
+  const page3Users = [makeUser(401)];
+  let total = 401;
+
+  await page.route("**/api/admin/users**", async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (url.pathname !== "/api/admin/users" || req.method() !== "GET") {
+      await route.continue();
+      return;
+    }
+    const reqOffset = Number(url.searchParams.get("offset") ?? "0");
+    if (reqOffset >= 400) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          users: total > 400 ? page3Users : [],
+          total,
+          limit: 200,
+          offset: reqOffset,
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        users: page2Users,
+        total,
+        limit: 200,
+        offset: reqOffset,
+      }),
+    });
+  });
+
+  await page.goto("/admin?page=3");
+  const nav = page.getByTestId("admin-users-pagination");
+  await expect(nav).toContainText("Страница 3 из 3");
+  await expect(page.getByTestId("admin-users-count")).toHaveText("Показаны 401–401 из 401");
+
+  // Последний клиент на 3-й странице исчез (осталось 400 клиентов = 2 страницы): список сам откатывается на страницу 2.
+  total = 400;
+  await page.reload();
+  await expect(page).toHaveURL(/\/admin\?page=2$/);
+  await expect(nav).toContainText("Страница 2 из 2");
+  await expect(page.getByTestId("admin-users-count")).toHaveText("Показаны 201–400 из 400");
+  await expect(page.getByTestId("admin-user-row").first()).toContainText(`shrink-201-${unique}@test.local`);
+});
+
+test("админ: временная ошибка фонового обновления карточки не стирает черновик формы, а 404 заменяет её пустым экраном", async ({ page }) => {
+  const unique = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const clientEmail = `draft-keep-${unique}@test.local`;
+  await page.request.post("/api/test/login", { data: { email: `admin-draft-${unique}@test.local`, role: "admin" } });
+
+  const created = await page.request.post("/api/admin/users", {
+    data: { email: clientEmail, password: "пароль-клиента-1", name: "Исходное имя" },
+  });
+  expect(created.status()).toBe(201);
+  const userId = ((await created.json()) as { user: { id: string } }).user.id;
+
+  let getMode: "real" | "502" | "404" = "real";
+  await page.route(`**/api/admin/users/${userId}`, async (route) => {
+    if (route.request().method() !== "GET" || getMode === "real") {
+      await route.continue();
+      return;
+    }
+    if (getMode === "502") {
+      await route.fulfill({
+        status: 502,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "unavailable", message: "Временный сбой связи" }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 404,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "not_found", message: "Клиент не найден" }),
+    });
+  });
+
+  await page.goto(`/admin/users/${userId}`);
+  const details = page.getByTestId("admin-user-details");
+  const profile = details.getByTestId("admin-client-profile");
+  await expect(profile.getByLabel("Имя")).toHaveValue("Исходное имя");
+
+  // Админ начинает править имя (не сохраняя) и параллельно начисляет кредиты.
+  await profile.getByLabel("Имя").fill("Несохранённый черновик");
+  getMode = "502";
+
+  const credits = details.getByRole("form", { name: "Начисление и списание кредитов" });
+  await credits.getByLabel("Сколько кредитов").fill("100");
+  await credits.getByRole("button", { name: "Начислить" }).click();
+
+  // Фоновый refetch упал с 502: сверху показан баннер с повтором, но карточка и черновик остались на месте.
+  const refreshBanner = page.getByTestId("admin-user-refresh-error");
+  await expect(refreshBanner).toBeVisible();
+  await expect(refreshBanner).toContainText("Временный сбой связи");
+  await expect(details).toBeVisible();
+  await expect(profile.getByLabel("Имя")).toHaveValue("Несохранённый черновик");
+
+  // После повтора баннер уходит, а черновик имени по-прежнему цел.
+  getMode = "real";
+  await refreshBanner.getByRole("button", { name: "Повторить" }).click();
+  await expect(refreshBanner).toBeHidden();
+  await expect(profile.getByLabel("Имя")).toHaveValue("Несохранённый черновик");
+
+  // Если клиент удалён (404), карточка всё же заменяется экраном «Клиент не найден».
+  getMode = "404";
+  await credits.getByLabel("Сколько кредитов").fill("50");
+  await credits.getByRole("button", { name: "Начислить" }).click();
+  await expect(page.getByText("Клиент не найден")).toBeVisible();
+  await expect(details).toHaveCount(0);
 });

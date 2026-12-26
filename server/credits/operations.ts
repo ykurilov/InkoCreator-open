@@ -2,7 +2,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { withTransaction, type Tx } from "../db/client.ts";
 import { newId } from "../db/ids.ts";
-import { creditOperations, users } from "../db/schema.ts";
+import { creditLots, creditOperations, users } from "../db/schema.ts";
 import { isUniqueViolation } from "../db/violations.ts";
 import { HttpError, invalid } from "../http/errors.ts";
 import { insertLot, returnableLots, returnToLots, takeFromLots } from "./lots.ts";
@@ -64,7 +64,18 @@ export async function grantInTx(deps: CreditsDeps, tx: Tx, input: GrantInput): P
   const wallet = await lockWallet(deps, tx, input.userId);
   const [existing] = await tx.select().from(creditOperations).where(and(eq(creditOperations.kind, "grant"), eq(creditOperations.clientId, input.clientId)));
   if (existing) {
-    if (existing.userId !== input.userId || existing.amount !== input.amount) throw conflict(GRANT_ID_TAKEN);
+    if (
+      existing.userId !== input.userId ||
+      existing.amount !== input.amount ||
+      (existing.reason ?? null) !== (input.reason ?? null) ||
+      (existing.creditLotId !== null) !== (expiresAt !== null)
+    ) {
+      throw conflict(GRANT_ID_TAKEN);
+    }
+    if (existing.creditLotId !== null && expiresAt !== null) {
+      const [lot] = await tx.select({ expiresAt: creditLots.expiresAt }).from(creditLots).where(eq(creditLots.id, existing.creditLotId));
+      if (!lot || lot.expiresAt.getTime() !== expiresAt.getTime()) throw conflict(GRANT_ID_TAKEN);
+    }
     return { operation: existing, balance: wallet.balance, repeated: true };
   }
   if (input.expectedRate) {
@@ -92,7 +103,13 @@ export async function debit(deps: CreditsDeps, input: DebitInput): Promise<{ ope
     const wallet = await lockWallet(deps, tx, input.userId);
     const [existing] = await tx.select().from(creditOperations).where(and(eq(creditOperations.kind, "debit"), eq(creditOperations.clientId, input.clientId)));
     if (existing) {
-      if (existing.userId !== input.userId || existing.amount !== -input.amount) throw conflict(DEBIT_ID_TAKEN);
+      if (
+        existing.userId !== input.userId ||
+        existing.amount !== -input.amount ||
+        (existing.reason ?? null) !== (input.reason ?? null)
+      ) {
+        throw conflict(DEBIT_ID_TAKEN);
+      }
       return { operation: existing, balance: wallet.balance, repeated: true as const };
     }
     return spendFromWallet(deps, tx, wallet, input.userId, input.amount, "debit", { actorId: input.actorId, reason: input.reason, clientId: input.clientId }, DEBIT_ID_TAKEN);

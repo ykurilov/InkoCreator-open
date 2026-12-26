@@ -1,9 +1,9 @@
 import { keepPreviousData, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Link, useLocation, useSearch } from "wouter";
-import { Button, Chip, EmptyState, SearchField, Select, Skeleton, Table, TableBody, TableCell, TableHead, TableHeaderCell, TableRow } from "@ykurilov/ds-react";
+import { Banner, Button, Chip, EmptyState, SearchField, Select, Skeleton, Table, TableBody, TableCell, TableHead, TableHeaderCell, TableRow } from "@ykurilov/ds-react";
 import type { AdminUser, ListUsersResponse } from "@shared/api/admin";
-import { accessFilterSchema, userSortSchema, type AccessFilter, type UsersFilter, type UserSort } from "@shared/api/admin-reports";
+import { accessFilterSchema, USERS_LIST_LIMIT, userSortSchema, type AccessFilter, type UsersFilter, type UserSort } from "@shared/api/admin-reports";
 import { ApiRequestError } from "@/lib/api";
 import { adminKeys, getUser, listUsers, usersCsvUrl, usersSearch } from "./admin-api";
 import { QueryLoadError } from "./admin-ui";
@@ -34,7 +34,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 type Filters = Omit<UsersFilter, "query">;
 
-function parseSearchState(searchStr: string): { query: string; filters: Filters } {
+function parseSearchState(searchStr: string): { query: string; filters: Filters; page: number } {
   const params = new URLSearchParams(searchStr);
   const query = params.get("query")?.trim() ?? "";
   const access = accessFilterSchema.safeParse(params.get("access") ?? "").data;
@@ -43,7 +43,14 @@ function parseSearchState(searchStr: string): { query: string; filters: Filters 
   const rawKeySet = params.get("keySetId");
   const keySetId = rawKeySet === "none" || (rawKeySet && UUID_RE.test(rawKeySet)) ? rawKeySet : undefined;
   const sort = userSortSchema.safeParse(params.get("sort") ?? "").data ?? "created_desc";
-  return { query, filters: { access, role, keySetId, sort } };
+  const rawPage = Number(params.get("page"));
+  const rawOffset = Number(params.get("offset"));
+  const page = Number.isInteger(rawPage) && rawPage >= 1
+    ? rawPage
+    : Number.isInteger(rawOffset) && rawOffset >= 0
+      ? Math.floor(rawOffset / USERS_LIST_LIMIT) + 1
+      : 1;
+  return { query, filters: { access, role, keySetId, sort }, page };
 }
 
 function findCachedUser(queryClient: QueryClient, userId: string): AdminUser | undefined {
@@ -57,9 +64,11 @@ function findCachedUser(queryClient: QueryClient, userId: string): AdminUser | u
   return undefined;
 }
 
-function usersCountText(total: number, shown: number, updating: boolean): string {
-  const found = `Найдено: ${formatCredits(total)}`;
-  const base = shown < total ? `${found}. Показаны первые ${formatCredits(shown)} — уточните поиск или скачайте CSV` : found;
+function usersCountText(total: number, shown: number, offset: number, limit: number, updating: boolean): string {
+  const base =
+    (total > limit || offset > 0) && shown > 0
+      ? `Показаны ${formatCredits(offset + 1)}–${formatCredits(offset + shown)} из ${formatCredits(total)}`
+      : `Найдено: ${formatCredits(total)}`;
   return updating ? `${base} · Обновляем…` : base;
 }
 
@@ -85,8 +94,11 @@ function UserDetailsLoader({ userId }: { userId: string }) {
     return <Skeleton label="Загружаем клиента" />;
   }
 
-  if (userQuery.error) {
-    if (userQuery.error instanceof ApiRequestError && userQuery.error.status === 404) {
+  const errorStatus = userQuery.error instanceof ApiRequestError ? userQuery.error.status : null;
+  const fatalError = errorStatus === 404 || errorStatus === 401 || errorStatus === 403;
+
+  if (userQuery.error && (!userQuery.data || fatalError)) {
+    if (errorStatus === 404) {
       return (
         <EmptyState
           title="Клиент не найден"
@@ -106,7 +118,19 @@ function UserDetailsLoader({ userId }: { userId: string }) {
   }
 
   if (!userQuery.data) return null;
-  return <UserDetails key={userQuery.data.id} user={userQuery.data} />;
+  return (
+    <>
+      {userQuery.error && (
+        <Banner tone="danger" title="Не удалось обновить данные клиента" data-testid="admin-user-refresh-error">
+          {userQuery.error.message}{" "}
+          <Button variant="link" size="sm" loading={userQuery.isFetching} onClick={() => void userQuery.refetch()}>
+            Повторить
+          </Button>
+        </Banner>
+      )}
+      <UserDetails key={userQuery.data.id} user={userQuery.data} />
+    </>
+  );
 }
 
 export function AdminClients({ userId }: { userId?: string } = {}) {
@@ -117,6 +141,7 @@ export function AdminClients({ userId }: { userId?: string } = {}) {
   const [search, setSearch] = useState(initial.query);
   const query = useDebounced(search.trim(), SEARCH_DELAY_MS);
   const [filters, setFilters] = useState<Filters>(initial.filters);
+  const [page, setPage] = useState(initial.page);
   const [creating, setCreating] = useState(false);
   const lastWrittenSearch = useRef<string | null>(null);
 
@@ -130,29 +155,46 @@ export function AdminClients({ userId }: { userId?: string } = {}) {
     const parsed = parseSearchState(searchString);
     setSearch(parsed.query);
     setFilters(parsed.filters);
+    setPage(parsed.page);
   }, [searchString, userId]);
 
   const filter: UsersFilter = { ...filters, query };
+  const offset = (page - 1) * USERS_LIST_LIMIT;
 
   useEffect(() => {
     if (userId) return;
     if (typeof window === "undefined" || window.location.pathname !== "/admin") return;
-    const nextSearch = usersSearch(filter);
+    const nextSearch = usersSearch(filter, { page });
     if (window.location.search !== nextSearch) {
       lastWrittenSearch.current = nextSearch;
       window.history.replaceState(null, "", `/admin${nextSearch}`);
     }
-  }, [userId, filter.query, filter.access, filter.role, filter.keySetId, filter.sort]);
+  }, [userId, filter.query, filter.access, filter.role, filter.keySetId, filter.sort, page]);
 
   const keySets = useKeySets();
   const usersQuery = useQuery({
-    queryKey: adminKeys.users(filter),
-    queryFn: () => listUsers(filter),
+    queryKey: adminKeys.users(filter, offset),
+    queryFn: () => listUsers(filter, offset),
     placeholderData: keepPreviousData,
     enabled: !userId,
   });
   const users = usersQuery.data?.users ?? [];
+  const totalPages = usersQuery.data
+    ? Math.max(1, Math.ceil(usersQuery.data.total / Math.max(1, usersQuery.data.limit)))
+    : 1;
+  const shownOffset = usersQuery.data?.offset ?? 0;
+  const shownLimit = Math.max(1, usersQuery.data?.limit ?? USERS_LIST_LIMIT);
+  const offsetMismatch = Boolean(
+    usersQuery.data && !usersQuery.isPlaceholderData && usersQuery.data.offset !== offset,
+  );
+  const shownPage = Math.floor(shownOffset / shownLimit) + 1;
+  const displayedPage = offsetMismatch ? shownPage : page;
   const liveKeySets = (keySets.data ?? []).filter((s) => !s.archived);
+
+  useEffect(() => {
+    if (userId || !usersQuery.data || usersQuery.isPlaceholderData) return;
+    if (page > totalPages) setPage(totalPages);
+  }, [userId, usersQuery.data, usersQuery.isPlaceholderData, page, totalPages]);
 
   const keySetLabel = (id: string | null): { text: string; muted: boolean } => {
     if (!id) return { text: "Нет набора", muted: true };
@@ -162,8 +204,10 @@ export function AdminClients({ userId }: { userId?: string } = {}) {
     return found ? { text: found.name, muted: false } : { text: "Набор удалён", muted: true };
   };
 
-  const setFilter = <K extends keyof Filters>(key: K, value: Filters[K] | "") =>
+  const setFilter = <K extends keyof Filters>(key: K, value: Filters[K] | "") => {
     setFilters((cur) => ({ ...cur, [key]: value === "" ? undefined : value }));
+    setPage(1);
+  };
 
   const hasActiveFilters = Boolean(
     search.trim() || filters.access || filters.keySetId || filters.role || (filters.sort && filters.sort !== "created_desc"),
@@ -173,6 +217,7 @@ export function AdminClients({ userId }: { userId?: string } = {}) {
   const resetFilters = () => {
     setSearch("");
     setFilters({ sort: "created_desc" });
+    setPage(1);
   };
 
   const now = new Date();
@@ -184,6 +229,7 @@ export function AdminClients({ userId }: { userId?: string } = {}) {
       onCreated={(user) => {
         queryClient.setQueryData(adminKeys.user(user.id), user);
         setSearch("");
+        setPage(1);
       }}
     />
   );
@@ -224,8 +270,14 @@ export function AdminClients({ userId }: { userId?: string } = {}) {
         aria-label="Поиск по почте и имени"
         placeholder="Поиск по почте и имени"
         value={search}
-        onChange={(e) => setSearch(e.target.value)}
-        onClear={() => setSearch("")}
+        onChange={(e) => {
+          setSearch(e.target.value);
+          setPage(1);
+        }}
+        onClear={() => {
+          setSearch("");
+          setPage(1);
+        }}
         kbd={null}
       />
 
@@ -274,9 +326,17 @@ export function AdminClients({ userId }: { userId?: string } = {}) {
 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="m-0 text-sm text-[var(--yk-muted)]" data-testid="admin-users-count" aria-live="polite">
-          {usersQuery.data ? usersCountText(usersQuery.data.total, usersQuery.data.users.length, usersQuery.isPlaceholderData) : "\u00a0"}
+          {usersQuery.data
+            ? usersCountText(
+                usersQuery.data.total,
+                usersQuery.data.users.length,
+                shownOffset,
+                usersQuery.data.limit,
+                usersQuery.isPlaceholderData,
+              )
+            : "\u00a0"}
         </p>
-        <Button variant="outline" size="sm" href={usersCsvUrl(filter)} download data-testid="admin-users-csv">Скачать CSV</Button>
+        <Button variant="outline" size="sm" href={usersCsvUrl({ ...filters, query: search.trim() })} download data-testid="admin-users-csv">Скачать CSV</Button>
       </div>
 
       {usersQuery.error && (
@@ -293,9 +353,15 @@ export function AdminClients({ userId }: { userId?: string } = {}) {
           <Skeleton label="Загружаем клиентов" />
         ) : !usersQuery.data ? null : users.length === 0 ? (
           <EmptyState
-            title={filtered ? "Никого не нашли" : "Клиентов пока нет"}
-            description={filtered ? "Измените поиск или фильтры" : "Нажмите «Новый клиент», чтобы завести первого"}
-            actions={hasActiveFilters ? <Button type="button" variant="outline" size="sm" onClick={resetFilters}>Сбросить фильтры</Button> : undefined}
+            title={page > 1 && usersQuery.data.total > 0 ? "На этой странице никого нет" : filtered ? "Никого не нашли" : "Клиентов пока нет"}
+            description={page > 1 && usersQuery.data.total > 0 ? "Вернитесь на первую страницу списка" : filtered ? "Измените поиск или фильтры" : "Нажмите «Новый клиент», чтобы завести первого"}
+            actions={
+              page > 1 && usersQuery.data.total > 0 ? (
+                <Button type="button" variant="outline" size="sm" onClick={() => setPage(1)}>На первую страницу</Button>
+              ) : hasActiveFilters ? (
+                <Button type="button" variant="outline" size="sm" onClick={resetFilters}>Сбросить фильтры</Button>
+              ) : undefined
+            }
           />
         ) : (
           <Table aria-label="Клиенты">
@@ -366,6 +432,38 @@ export function AdminClients({ userId }: { userId?: string } = {}) {
           </Table>
         )}
       </div>
+
+      {usersQuery.data && (usersQuery.data.total > usersQuery.data.limit || page > 1) && (
+        <nav className="flex flex-wrap items-center justify-between gap-2 pt-1" aria-label="Страницы списка клиентов" data-testid="admin-users-pagination">
+          <span className="text-sm text-[var(--yk-muted)] tabular-nums">
+            Страница {formatCredits(displayedPage)} из {formatCredits(totalPages)}
+          </span>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={usersQuery.isPlaceholderData || displayedPage <= 1}
+              onClick={() => setPage(Math.max(1, displayedPage - 1))}
+            >
+              ← Назад
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={usersQuery.isPlaceholderData || displayedPage >= totalPages}
+              onClick={() => {
+                const next = Math.min(totalPages, displayedPage + 1);
+                if (next === page) void usersQuery.refetch();
+                else setPage(next);
+              }}
+            >
+              Вперёд →
+            </Button>
+          </div>
+        </nav>
+      )}
     </>
   );
 }

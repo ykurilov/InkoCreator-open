@@ -18,7 +18,7 @@ use subtle::ConstantTimeEq;
 use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::launcher::Launcher;
-use crate::mcp_crypto::{ct_eq_str, sha256_hex};
+use crate::mcp_crypto::{ct_eq_str, sha256_hex, McpCrypto};
 use crate::mcp_oauth::McpManager;
 use crate::models::RedactedString;
 use crate::runtime::discover_runtimes;
@@ -114,8 +114,8 @@ pub fn shared_mcp_gateway_routes(state: Arc<BrowserState>) -> Router {
         ))
 }
 
-/// Builds the unauthenticated public sub-router for `antidebot-browser`
-/// (currently `GET /api/oauth/client-metadata.json` for OAuth 2.1 CIMD).
+/// Builds the unauthenticated public sub-router (currently
+/// `GET /api/oauth/client-metadata.json` for OAuth 2.1 CIMD).
 pub fn shared_public_routes(state: Arc<BrowserState>) -> Router {
     Router::new()
         .route(
@@ -295,14 +295,25 @@ pub async fn bootstrap_browser_state() -> (SocketAddr, Arc<BrowserState>) {
         std::process::exit(1);
     }
 
+    let store_crypto = match McpCrypto::from_env() {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::error!(error = %err, "invalid ANTIDEBOT_ENCRYPTION_KEY format");
+            std::process::exit(1);
+        }
+    };
+
     let db_path = data_dir.join("antidebot.sqlite");
-    let store = match Store::open(&db_path) {
+    let store = match Store::open_with_crypto(&db_path, store_crypto.clone()) {
         Ok(s) => Arc::new(s),
         Err(err) => {
             tracing::error!(db = %db_path.display(), error = %err, "failed to open SQLite store");
             std::process::exit(1);
         }
     };
+    if store_crypto.is_some() {
+        tracing::info!("SQLite proxy_json transparent AES-256-GCM encryption enabled");
+    }
 
     let launcher = Arc::new(Launcher::new(Arc::clone(&store), data_dir.clone()));
 

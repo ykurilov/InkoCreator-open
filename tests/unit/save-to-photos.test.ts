@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { photoFileStore, photoFileUrl, savesThroughShare, shareFile, type ShareNavigator } from "@/features/viewer/save-to-photos";
+import type { FeedItem } from "@shared/api/feed";
+import { pickDownloadFormat, runShareSave, saveOtherFormatViaShare } from "@/features/viewer/SaveResultButton";
+import { photoFileStore, photoFileUrl, savesThroughShare, shareFile, type ShareNavigator, type ShareOutcome } from "@/features/viewer/save-to-photos";
 
 // «Сохранить» на iPhone и iPad: ссылка-скачивание там в «Фото» не кладёт (а с экрана «Домой» не делает ничего),
 // поэтому файл заранее загружается и отдаётся окну «Поделиться» прямо от касания.
@@ -101,5 +103,175 @@ describe("загрузка файла для «Фото»", () => {
     expect(store.loaded("a")).toBeUndefined();
     expect(store.loaded("b")).toBeDefined();
     expect(store.loaded("c")).toBeDefined();
+  });
+});
+
+describe("сохранение другого формата через Share Sheet (SaveOtherFormatRow)", () => {
+  const readyImage: FeedItem = {
+    id: "r-save-1",
+    generationId: "g-1",
+    status: "ready",
+    kind: "image",
+    width: 1024,
+    height: 1024,
+    thumbhash: null,
+    thumbUrl: "/t.webp",
+    previewUrl: "/p.webp",
+    isFavorite: false,
+    modelId: "gpt-image-2.5-flare",
+    prompt: "тест",
+    failure: null,
+    createdAt: "2026-12-20T10:00:00.000Z",
+  };
+
+  it("при saved и unsupported возвращает true, запоминает формат и закрывает панель (onDone)", async () => {
+    const file = png();
+    const store = { loaded: () => file, preload: vi.fn(async () => file) };
+
+    for (const outcome of ["saved", "unsupported"] as const) {
+      const toast = { show: vi.fn(), dismiss: vi.fn() };
+      const download = vi.fn();
+      const remember = vi.fn();
+      const onDone = vi.fn();
+
+      const ok = await saveOtherFormatViaShare(
+        (format) => runShareSave({ item: readyImage, format, toast, store, share: async () => outcome, download }),
+        "jpeg",
+        { remember, onDone },
+      );
+
+      expect(ok).toBe(true);
+      expect(remember).toHaveBeenCalledWith("jpeg");
+      expect(onDone).toHaveBeenCalledTimes(1);
+      if (outcome === "unsupported") expect(download).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("при cancelled, needs-tap, failed и ошибке загрузки возвращает false и не закрывает панель", async () => {
+    const file = png();
+    const loadedStore = { loaded: () => file, preload: vi.fn(async () => file) };
+
+    for (const outcome of ["cancelled", "needs-tap", "failed"] as ShareOutcome[]) {
+      const toast = { show: vi.fn(), dismiss: vi.fn() };
+      const remember = vi.fn();
+      const onDone = vi.fn();
+
+      const ok = await saveOtherFormatViaShare(
+        (format) => runShareSave({ item: readyImage, format, toast, store: loadedStore, share: async () => outcome }),
+        "jpeg",
+        { remember, onDone },
+      );
+
+      expect(ok).toBe(false);
+      expect(remember).not.toHaveBeenCalled();
+      expect(onDone).not.toHaveBeenCalled();
+      if (outcome === "cancelled") expect(toast.show).not.toHaveBeenCalled();
+      else expect(toast.show).toHaveBeenCalledTimes(1);
+    }
+
+    // Ошибка загрузки файла
+    const failingStore = { loaded: () => undefined, preload: vi.fn(async () => { throw new Error("network"); }) };
+    const toast = { show: vi.fn(), dismiss: vi.fn() };
+    const remember = vi.fn();
+    const onDone = vi.fn();
+    const ok = await saveOtherFormatViaShare(
+      (format) => runShareSave({ item: readyImage, format, toast, store: failingStore, share: async () => "saved" }),
+      "jpeg",
+      { remember, onDone },
+    );
+    expect(ok).toBe(false);
+    expect(toast.show).toHaveBeenCalledTimes(1);
+    expect(remember).not.toHaveBeenCalled();
+    expect(onDone).not.toHaveBeenCalled();
+  });
+
+  it("после needs-tap успешное повторное нажатие «Сохранить» в тосте запоминает формат и вызывает onDone", async () => {
+    const file = png();
+    const store = { loaded: () => file, preload: vi.fn(async () => file) };
+    let toastAction: (() => void) | undefined;
+    const toast = {
+      show: vi.fn((opts: { onAction?: () => void }) => {
+        toastAction = opts.onAction;
+        return "toast-1";
+      }),
+      dismiss: vi.fn(),
+    };
+    const share = vi
+      .fn<(f: File) => Promise<ShareOutcome>>()
+      .mockResolvedValueOnce("needs-tap")
+      .mockResolvedValueOnce("saved");
+    const remember = vi.fn();
+    const onDone = vi.fn();
+
+    const ok = await saveOtherFormatViaShare(
+      (format, options) => runShareSave({ item: readyImage, format, toast, store, share, onSuccess: options?.onSuccess }),
+      "jpeg",
+      { remember, onDone },
+    );
+
+    expect(ok).toBe(false);
+    expect(remember).not.toHaveBeenCalled();
+    expect(onDone).not.toHaveBeenCalled();
+    expect(toastAction).toBeTypeOf("function");
+
+    toastAction!();
+    await vi.waitFor(() => {
+      expect(remember).toHaveBeenCalledTimes(1);
+      expect(remember).toHaveBeenCalledWith("jpeg");
+      expect(onDone).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("при выборе формата через pick на iOS не запоминает формат при отмене и запоминает только после успеха (включая повтор из тоста)", async () => {
+    const file = png();
+    const store = { loaded: () => file, preload: vi.fn(async () => file) };
+
+    // 1. Отмена системного окна Share Sheet — формат НЕ запоминается.
+    const cancelToast = { show: vi.fn(), dismiss: vi.fn() };
+    const cancelRemember = vi.fn();
+    pickDownloadFormat({
+      format: "jpeg",
+      viaShare: true,
+      save: (format, options) =>
+        runShareSave({ item: readyImage, format, toast: cancelToast, store, share: async () => "cancelled", onSuccess: options?.onSuccess }),
+      download: vi.fn(),
+      remember: cancelRemember,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(cancelRemember).not.toHaveBeenCalled();
+
+    // 2. Повтор через тост (needs-tap → saved) — формат запоминается только после успешного повтора.
+    let retryAction: (() => void) | undefined;
+    const retryToast = {
+      show: vi.fn((opts: { onAction?: () => void }) => {
+        retryAction = opts.onAction;
+        return "toast-2";
+      }),
+      dismiss: vi.fn(),
+    };
+    const retryShare = vi
+      .fn<(f: File) => Promise<ShareOutcome>>()
+      .mockResolvedValueOnce("needs-tap")
+      .mockResolvedValueOnce("saved");
+    const retryRemember = vi.fn();
+    pickDownloadFormat({
+      format: "jpeg",
+      viaShare: true,
+      save: (format, options) =>
+        runShareSave({ item: readyImage, format, toast: retryToast, store, share: retryShare, onSuccess: options?.onSuccess }),
+      download: vi.fn(),
+      remember: retryRemember,
+    });
+    await vi.waitFor(() => {
+      expect(retryAction).toBeTypeOf("function");
+    });
+    expect(retryRemember).not.toHaveBeenCalled();
+
+    retryAction!();
+    await vi.waitFor(() => {
+      expect(retryRemember).toHaveBeenCalledTimes(1);
+      expect(retryRemember).toHaveBeenCalledWith("jpeg");
+    });
   });
 });

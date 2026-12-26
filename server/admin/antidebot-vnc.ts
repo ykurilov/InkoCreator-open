@@ -21,7 +21,36 @@ const WS_FORWARD_HEADERS = ["sec-websocket-key", "sec-websocket-version", "sec-w
 const SESSION_TOKEN_RE = /^[A-Za-z0-9_-]{20,100}$/;
 const VNC_HANDSHAKE_TIMEOUT_MS = 15_000;
 const VNC_SESSION_RECHECK_MS = 30_000;
-const EMBED_CSP = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src ws: wss:; img-src 'self' data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+
+function safeCspHost(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s;,'"\\/@]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) return null;
+    return parsed.host || null;
+  } catch {
+    return null;
+  }
+}
+
+function buildEmbedCsp(c: Context, reqUrl: URL, config: AppDeps["config"]): string {
+  const hosts = new Set<string>();
+  const add = (raw: string | null | undefined) => {
+    const h = safeCspHost(raw);
+    if (h) hosts.add(h);
+  };
+  add(c.req.header("host") ?? reqUrl.host);
+  if (config.trustProxy) add(c.req.header("x-forwarded-host")?.split(",")[0]);
+  if (config.publicBaseUrl) {
+    try { add(new URL(config.publicBaseUrl).host); } catch { /* ignore */ }
+  }
+  const connectSrc = hosts.size > 0
+    ? [...hosts].flatMap((h) => [`ws://${h}`, `wss://${h}`]).join(" ")
+    : "'self'";
+  return `default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src ${connectSrc}; img-src 'self' data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`;
+}
 
 export type VncUpgradeOptions = { handshakeTimeoutMs?: number; sessionRecheckMs?: number };
 
@@ -144,7 +173,11 @@ export function antidebotVncRoutes(app: App, deps: AppDeps): void {
     if (isRead && reqUrl.pathname === ANTIDEBOT_VNC_UI_PATH) {
       return new Response(c.req.method === "HEAD" ? null : renderAntidebotVncEmbedHtml(`${ANTIDEBOT_VNC_PREFIX}/websockify`), {
         status: 200,
-        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": EMBED_CSP },
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "content-security-policy": buildEmbedCsp(c, reqUrl, deps.config),
+        },
       });
     }
     const targetUrl = buildTargetUrl(vncUrl, reqUrl.pathname, reqUrl.search);

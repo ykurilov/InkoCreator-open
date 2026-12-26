@@ -1,9 +1,11 @@
 import { and, desc, eq, inArray, isNotNull, isNull, lt, or } from "drizzle-orm";
 import type { ReferenceKind, UploadedReferencesPage } from "@shared/api/references";
+import { withTransaction, type Db, type Tx } from "../db/client.ts";
 import { characterSheets, references, results } from "../db/schema.ts";
 import type { AppDeps } from "../deps.ts";
 import { studioFileUrl } from "../files/index.ts";
 import { imageBytesOf } from "./resolve.ts";
+import { assertRoomForUpload, lockUserUploads } from "./room.ts";
 
 export async function uploadedReferences(
   deps: AppDeps,
@@ -45,19 +47,35 @@ export async function uploadedReferences(
   };
 }
 
-const ownInWindow = (deps: AppDeps, userId: string, ids: string[]) =>
+const ownInWindow = (db: Db | Tx, userId: string, ids: string[]) =>
   and(
     eq(references.userId, userId),
     inArray(references.id, [...new Set(ids)]),
-    or(eq(references.source, "upload"), inArray(references.id, deps.db.select({ id: characterSheets.referenceId }).from(characterSheets).where(eq(characterSheets.userId, userId)))),
+    or(eq(references.source, "upload"), inArray(references.id, db.select({ id: characterSheets.referenceId }).from(characterSheets).where(eq(characterSheets.userId, userId)))),
   );
 
 export async function removeUploaded(deps: AppDeps, userId: string, ids: string[]): Promise<string[]> {
-  await deps.db.update(references).set({ removedAt: deps.clock.now() }).where(and(ownInWindow(deps, userId, ids), isNull(references.removedAt)));
-  return (await deps.db.select({ id: references.id }).from(references).where(and(ownInWindow(deps, userId, ids), isNotNull(references.removedAt)))).map((r) => r.id);
+  if (ids.length === 0) return [];
+  return withTransaction(deps.db, async (tx) => {
+    await lockUserUploads(tx, userId);
+    const where = ownInWindow(tx, userId, ids);
+    await tx.update(references).set({ removedAt: deps.clock.now() }).where(and(where, isNull(references.removedAt)));
+    return (await tx.select({ id: references.id }).from(references).where(and(where, isNotNull(references.removedAt)))).map((r) => r.id);
+  });
 }
 
 export async function restoreUploaded(deps: AppDeps, userId: string, ids: string[]): Promise<string[]> {
-  await deps.db.update(references).set({ removedAt: null }).where(ownInWindow(deps, userId, ids));
-  return (await deps.db.select({ id: references.id }).from(references).where(ownInWindow(deps, userId, ids))).map((r) => r.id);
+  if (ids.length === 0) return [];
+  return withTransaction(deps.db, async (tx) => {
+    await lockUserUploads(tx, userId);
+    const where = ownInWindow(tx, userId, ids);
+    const rows = await tx
+      .select({ id: references.id, source: references.source, bytes: references.bytes, removedAt: references.removedAt })
+      .from(references)
+      .where(where);
+    const adding = rows.filter((r) => r.source === "upload" && r.removedAt !== null).reduce((sum, r) => sum + (r.bytes ?? 0), 0);
+    if (adding > 0) await assertRoomForUpload(deps, tx, userId, adding);
+    await tx.update(references).set({ removedAt: null }).where(and(where, isNotNull(references.removedAt)));
+    return rows.map((r) => r.id);
+  });
 }

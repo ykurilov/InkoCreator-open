@@ -1,10 +1,10 @@
 //! Cross-platform Chromium runtime discovery, version probing, and pinned
-//! AliasMode Chromium 159 (`v159.0.8154.34-aliasmode.1`) download & SHA-256 verification.
+//! AliasMode Chromium 159 (`v159.0.8154.113-aliasmode.1`) download & SHA-256 verification.
 //!
 //! Linux x64 primary target:
-//! - Archive: `aliasmode-chromium-159.0.8154.34-linux-x64.tar.zst`
-//! - Archive SHA-256: `bbc9a86fe2a0632fa79ba898e8834ec75769222c6bb31cee49191e2c3b864982`
-//! - Binary (`chrome`) SHA-256: `fa06640b9efc2b537a2de3775fb70e59f284c15ecf2dcda539ea1026f7c883d5`
+//! - Archive: `aliasmode-chromium-159.0.8154.113-linux-x64.tar.zst`
+//! - Archive SHA-256: `b9a1c12c79291af87f0292566b69fa5ee208aa37f15a8ce7b509f6960ee25c6e`
+//! - Binary (`chrome`) SHA-256: `29a037cf23dab06900496b8828fbc3b545366ef97b33f20012f0e2a9d9d8b471`
 //!
 //! Also discovers `/opt/antidebot/runtimes/*` (Docker pre-baked image), `<data_dir>/runtimes/*`,
 //! `ANTIDEBOT_CHROMIUM_BIN`, and macOS Chrome for Testing / Patched Chromium for local `cargo test`.
@@ -29,24 +29,26 @@ use crate::process::canonicalize_or_abs;
 /// Default system-wide runtime directory baked into the Docker image.
 pub const OPT_RUNTIMES_DIR: &str = "/opt/antidebot/runtimes";
 
-/// Pinned GPL-3.0 AliasMode Chromium 159 (`v159.0.8154.34-aliasmode.1`) release constants.
-pub const PATCHED_CHROMIUM_VERSION: &str = "159.0.8154.34";
-pub const PATCHED_CHROMIUM_RELEASE_TAG: &str = "v159.0.8154.34-aliasmode.1";
-pub const PATCHED_CHROMIUM_DIR_NAME: &str = "patched-chromium-159.0.8154.34";
+/// Pinned GPL-3.0 AliasMode Chromium 159 (`v159.0.8154.113-aliasmode.1`) Linux x64 release constants.
+pub const PATCHED_CHROMIUM_VERSION: &str = "159.0.8154.113";
+pub const PATCHED_CHROMIUM_RELEASE_TAG: &str = "v159.0.8154.113-aliasmode.1";
+pub const PATCHED_CHROMIUM_DIR_NAME: &str = "patched-chromium-159.0.8154.113";
 pub const PATCHED_CHROMIUM_DISPLAY_NAME: &str = "AliasMode Chromium 159 (C++ antidetect)";
 
 // Linux x64 (.tar.zst)
-pub const PATCHED_CHROMIUM_LINUX_X64_URL: &str = "https://github.com/aliasmode/aliasmode-chromium/releases/download/v159.0.8154.34-aliasmode.1/aliasmode-chromium-159.0.8154.34-linux-x64.tar.zst";
+pub const PATCHED_CHROMIUM_LINUX_X64_URL: &str = "https://github.com/aliasmode/aliasmode-chromium/releases/download/v159.0.8154.113-aliasmode.1/aliasmode-chromium-159.0.8154.113-linux-x64.tar.zst";
 pub const PATCHED_CHROMIUM_LINUX_X64_ARCHIVE_SHA256: &str =
-    "bbc9a86fe2a0632fa79ba898e8834ec75769222c6bb31cee49191e2c3b864982";
+    "b9a1c12c79291af87f0292566b69fa5ee208aa37f15a8ce7b509f6960ee25c6e";
 pub const PATCHED_CHROMIUM_LINUX_X64_ARCHIVE_SIZE: u64 = 175_301_010;
 pub const PATCHED_CHROMIUM_LINUX_X64_ARCHIVE_ROOT: &str =
-    "aliasmode-chromium-159.0.8154.34-linux-x64";
+    "aliasmode-chromium-159.0.8154.113-linux-x64";
 pub const PATCHED_CHROMIUM_LINUX_X64_EXECUTABLE_REL: &str = "chrome";
 pub const PATCHED_CHROMIUM_LINUX_X64_EXECUTABLE_SHA256: &str =
-    "fa06640b9efc2b537a2de3775fb70e59f284c15ecf2dcda539ea1026f7c883d5";
+    "29a037cf23dab06900496b8828fbc3b545366ef97b33f20012f0e2a9d9d8b471";
 
-// macOS arm64 (.zip)
+// macOS arm64 (.zip) — remains on v159.0.8154.34-aliasmode.1 (no macos-arm64 asset in .113 release)
+pub const PATCHED_CHROMIUM_MACOS_ARM64_VERSION: &str = "159.0.8154.34";
+pub const PATCHED_CHROMIUM_MACOS_ARM64_DIR_NAME: &str = "patched-chromium-159.0.8154.34";
 pub const PATCHED_CHROMIUM_MACOS_ARM64_URL: &str = "https://github.com/aliasmode/aliasmode-chromium/releases/download/v159.0.8154.34-aliasmode.1/aliasmode-chromium-159.0.8154.34-macos-arm64.zip";
 pub const PATCHED_CHROMIUM_MACOS_ARM64_ARCHIVE_SHA256: &str =
     "03e4fb374a39159ed83cfc8248cec119ad94cc5669d3f33a3e99aa5f1da2f04c";
@@ -298,14 +300,14 @@ pub fn resolve_active_runtime(
     Ok(runtimes[0].clone())
 }
 
-/// Downloads the pinned AliasMode Chromium 159 (`v159.0.8154.34-aliasmode.1`) archive for the
-/// current OS/arch, verifies both archive SHA-256 and extracted executable SHA-256, and installs
-/// it atomically under `<data_dir>/runtimes/patched-chromium-159.0.8154.34/`.
+/// Downloads the pinned AliasMode Chromium 159 archive for the current OS/arch,
+/// verifies both archive SHA-256 and extracted executable SHA-256, and installs
+/// it atomically under `<data_dir>/runtimes/patched-chromium-<version>/`.
 pub async fn download_patched_chromium(
     data_dir: &Path,
     on_progress: impl Fn(RuntimeDownloadProgress) + Send + 'static,
 ) -> Result<RuntimeInfo, RuntimeError> {
-    let (url, archive_sha, archive_size, archive_root, exec_rel, exec_sha, is_tar_zst) =
+    let (url, archive_sha, archive_size, archive_root, exec_rel, exec_sha, version, dir_name, is_tar_zst) =
         if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             (
                 PATCHED_CHROMIUM_LINUX_X64_URL,
@@ -314,6 +316,8 @@ pub async fn download_patched_chromium(
                 PATCHED_CHROMIUM_LINUX_X64_ARCHIVE_ROOT,
                 PATCHED_CHROMIUM_LINUX_X64_EXECUTABLE_REL,
                 PATCHED_CHROMIUM_LINUX_X64_EXECUTABLE_SHA256,
+                PATCHED_CHROMIUM_VERSION,
+                PATCHED_CHROMIUM_DIR_NAME,
                 true,
             )
         } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -324,6 +328,8 @@ pub async fn download_patched_chromium(
                 PATCHED_CHROMIUM_MACOS_ARM64_ARCHIVE_ROOT,
                 PATCHED_CHROMIUM_MACOS_ARM64_EXECUTABLE_REL,
                 PATCHED_CHROMIUM_MACOS_ARM64_EXECUTABLE_SHA256,
+                PATCHED_CHROMIUM_MACOS_ARM64_VERSION,
+                PATCHED_CHROMIUM_MACOS_ARM64_DIR_NAME,
                 false,
             )
         } else {
@@ -341,8 +347,8 @@ pub async fn download_patched_chromium(
         archive_root,
         exec_rel,
         exec_sha,
-        PATCHED_CHROMIUM_VERSION,
-        PATCHED_CHROMIUM_DIR_NAME,
+        version,
+        dir_name,
         is_tar_zst,
         on_progress,
     )
@@ -1070,8 +1076,18 @@ mod tests {
 
     #[test]
     fn pinned_v159_linux_x64_constants_are_valid_sha256() {
-        assert_eq!(PATCHED_CHROMIUM_VERSION, "159.0.8154.34");
-        assert_eq!(PATCHED_CHROMIUM_RELEASE_TAG, "v159.0.8154.34-aliasmode.1");
+        assert_eq!(PATCHED_CHROMIUM_VERSION, "159.0.8154.113");
+        assert_eq!(PATCHED_CHROMIUM_RELEASE_TAG, "v159.0.8154.113-aliasmode.1");
+        assert_eq!(PATCHED_CHROMIUM_DIR_NAME, "patched-chromium-159.0.8154.113");
+        assert_eq!(
+            PATCHED_CHROMIUM_LINUX_X64_ARCHIVE_SHA256,
+            "b9a1c12c79291af87f0292566b69fa5ee208aa37f15a8ce7b509f6960ee25c6e"
+        );
+        assert_eq!(
+            PATCHED_CHROMIUM_LINUX_X64_EXECUTABLE_SHA256,
+            "29a037cf23dab06900496b8828fbc3b545366ef97b33f20012f0e2a9d9d8b471"
+        );
+        assert_eq!(PATCHED_CHROMIUM_MACOS_ARM64_VERSION, "159.0.8154.34");
         assert_eq!(PATCHED_CHROMIUM_LINUX_X64_ARCHIVE_SHA256.len(), 64);
         assert_eq!(PATCHED_CHROMIUM_LINUX_X64_EXECUTABLE_SHA256.len(), 64);
         assert!(PATCHED_CHROMIUM_LINUX_X64_URL.ends_with(".tar.zst"));
@@ -1091,10 +1107,10 @@ mod tests {
         ));
         let patched_dir = dir
             .join("runtimes")
-            .join("patched-chromium-159.0.8154.34");
+            .join("patched-chromium-159.0.8154.113");
         fs::create_dir_all(&patched_dir).unwrap();
         let fake_chrome = patched_dir.join("chrome");
-        fs::write(&fake_chrome, "#!/bin/sh\necho 'Chromium 159.0.8154.34'\n").unwrap();
+        fs::write(&fake_chrome, "#!/bin/sh\necho 'Chromium 159.0.8154.113'\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1104,7 +1120,7 @@ mod tests {
         let found = discover_runtimes(&dir, None);
         let first = found
             .iter()
-            .find(|r| r.id == "managed-patched-chromium-159.0.8154.34")
+            .find(|r| r.id == "managed-patched-chromium-159.0.8154.113")
             .expect("patched linux runtime discovered");
         assert_eq!(first.kind, RuntimeKind::PatchedChromium);
         assert!(first.capabilities.supports_native_fingerprint_flags);

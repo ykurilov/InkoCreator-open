@@ -111,9 +111,11 @@ export function createMarkSaves(client: QueryClient, api: MarksApi) {
     fresher(loaded: AdminModelsDto): AdminModelsDto {
       const shown = client.getQueryData<AdminModelsDto>(adminKeys.models);
       if (!shown) return loaded;
+      const catalog = loaded.catalog ?? shown.catalog;
       return {
         image: older(loaded.image, shown.image) ? shown.image : loaded.image,
         video: older(loaded.video, shown.video) ? shown.video : loaded.video,
+        ...(catalog ? { catalog } : {}),
       };
     },
   };

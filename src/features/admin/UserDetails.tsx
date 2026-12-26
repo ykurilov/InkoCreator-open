@@ -1,7 +1,7 @@
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
 import { Link } from "wouter";
-import { Banner, Button, Card, Chip, SegmentedControl, Skeleton, Table, TableBody, TableCell, TableHead, TableHeaderCell, TableRow, TextField, useToast } from "@ykurilov/ds-react";
+import { Banner, Button, Card, Chip, SegmentedControl, Skeleton, Switch, Table, TableBody, TableCell, TableHead, TableHeaderCell, TableRow, TextField, useToast } from "@ykurilov/ds-react";
 import { MAX_GRANT, type AdminUser, type CreditOperationDto, type GrantResponse, type UpdateUserBody } from "@shared/api/admin";
 import { displayCredits, currencySymbol, moneyCredits, type Currency } from "@shared/credit-display";
 import { CurrencyFields, currencyNames, defaultCreditRate } from "./CurrencyFields";
@@ -25,8 +25,11 @@ import {
   formatExpiringSummary,
   formatSignedCredits,
   operationLabels,
+  resolveProfileDraft,
+  type AccessEnd,
+  type ProfileDraft,
 } from "./format";
-import { creditRateText, parseCreditScale } from "./markup";
+import { creditRateText } from "./markup";
 import { useKeySets } from "./queries";
 
 export function UserDetails({ user }: { user: AdminUser }) {
@@ -89,6 +92,7 @@ export function UserDetails({ user }: { user: AdminUser }) {
       status={
         <div className="flex flex-wrap items-center gap-1.5">
           {isSelf && <Chip tone="neutral">Вы</Chip>}
+          {user.role !== "admin" && user.mcpEnabled && <Chip tone="neutral">MCP</Chip>}
           <Chip tone={status.tone}>{status.label}</Chip>
         </div>
       }
@@ -179,49 +183,44 @@ export function UserDetails({ user }: { user: AdminUser }) {
 function ProfileForm({ user, onSaved }: { user: AdminUser; onSaved(saved: AdminUser): void }) {
   const keySets = useKeySets();
   const toast = useToast();
-  const [name, setName] = useState(user.name ?? "");
-  const [keySetId, setKeySetId] = useState(user.keySetId ?? "");
-  const [currency, setCurrency] = useState<Currency | "">(user.creditCurrency ?? "");
-  const [scaleInput, setScaleInput] = useState(creditRateText(user.creditScale ?? null));
-  const savedScale = currency === user.creditCurrency ? user.creditScale : null;
-  const scale = parseCreditScale(scaleInput, savedScale);
-  const rateValid = !currency || (scale.ok && scale.value !== null);
+  const [draft, setDraft] = useState<ProfileDraft>({});
+  const { name, keySetId, currency, scaleInput, savedScale, rateValid, mcpEnabled, changes, changed } = resolveProfileDraft(user, draft);
+
   const save = useMutation({
-    mutationFn: (changes: UpdateUserBody) => updateUser(user.id, changes),
-    onSuccess: (saved) => {
-      setName(saved.name ?? "");
-      setKeySetId(saved.keySetId ?? "");
-      setCurrency(saved.creditCurrency ?? "");
-      setScaleInput(creditRateText(saved.creditScale ?? null));
+    mutationFn: ({ body }: { body: UpdateUserBody; sent: ProfileDraft }) => updateUser(user.id, body),
+    onSuccess: (saved, { sent }) => {
+      setDraft((cur) => {
+        const next: ProfileDraft = { ...cur };
+        if (next.name === sent.name) delete next.name;
+        if (next.keySetId === sent.keySetId) delete next.keySetId;
+        if (next.mcpEnabled === sent.mcpEnabled) delete next.mcpEnabled;
+        if (next.currency === sent.currency && next.scaleInput === sent.scaleInput) {
+          delete next.currency;
+          delete next.scaleInput;
+        }
+        return next;
+      });
       onSaved(saved);
       toast.show({ message: "Изменения сохранены" });
     },
   });
 
-  const changes: UpdateUserBody = {
-    ...(name.trim() !== (user.name ?? "") && { name: name.trim() || null }),
-    ...((keySetId || null) !== user.keySetId && { keySetId: keySetId || null }),
-    ...(!currency && user.creditCurrency && { creditCurrency: null, creditScale: null }),
-    ...(currency && scale.ok && (currency !== user.creditCurrency || scale.value !== user.creditScale)
-      ? { creditCurrency: currency, creditScale: scale.value } : {}),
-  };
-  const changed = Object.keys(changes).length > 0;
   const options = (keySets.data ?? []).filter((s) => (s.enabled && !s.archived) || s.id === user.keySetId);
   const current = keySets.data?.find((s) => s.id === user.keySetId);
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (!changed || !rateValid || save.isPending) return;
-    save.mutate(changes);
+    save.mutate({ body: changes, sent: draft });
   };
 
   return (
     <form className="flex flex-col gap-3" onSubmit={submit} data-testid="admin-client-profile" aria-label="Данные клиента">
       <h3 className="m-0 text-base font-semibold">Данные клиента</h3>
-      <TextField label="Имя" hint="Необязательно" autoComplete="off" value={name} onChange={(e) => setName(e.target.value)} />
+      <TextField label="Имя" hint="Необязательно" autoComplete="off" value={name} onChange={(e) => setDraft((cur) => ({ ...cur, name: e.target.value }))} />
       <KeySetSelect
         value={keySetId}
-        onChange={setKeySetId}
+        onChange={(next) => setDraft((cur) => ({ ...cur, keySetId: next }))}
         sets={options}
         allSets={keySets.data}
         currentKeySetId={user.keySetId}
@@ -240,10 +239,40 @@ function ProfileForm({ user, onSaved }: { user: AdminUser; onSaved(saved: AdminU
       />
       <CurrencyFields currency={currency} rate={scaleInput} savedScale={savedScale} showErrors balance={user.balance}
         changeCurrency={(next) => {
-          setCurrency(next);
-          setScaleInput(next === user.creditCurrency ? creditRateText(user.creditScale ?? null) : defaultCreditRate(next));
+          setDraft((cur) => ({
+            ...cur,
+            currency: next,
+            scaleInput: next === (user.creditCurrency ?? "") ? creditRateText(user.creditScale ?? null) : defaultCreditRate(next),
+          }));
         }}
-        changeRate={setScaleInput} />
+        changeRate={(next) => {
+          setDraft((cur) => ({
+            ...cur,
+            currency: cur.currency !== undefined ? cur.currency : (user.creditCurrency ?? ""),
+            scaleInput: next,
+          }));
+        }} />
+      <div className="flex flex-col gap-1">
+        {user.role === "admin" ? (
+          <>
+            <Switch checked disabled data-testid="admin-client-mcp-switch">Доступ к ИИ-агенту (MCP)</Switch>
+            <p className="m-0 text-xs text-[var(--yk-muted)]">У администраторов включён всегда</p>
+          </>
+        ) : (
+          <>
+            <Switch
+              checked={mcpEnabled}
+              onCheckedChange={(next) => setDraft((cur) => ({ ...cur, mcpEnabled: next }))}
+              data-testid="admin-client-mcp-switch"
+            >
+              Доступ к ИИ-агенту (MCP)
+            </Switch>
+            <p className="m-0 text-xs text-[var(--yk-muted)]">
+              Клиент сможет создать личный ключ в Настройках → «ИИ-агент». При выключении действующий ключ сразу отзывается.
+            </p>
+          </>
+        )}
+      </div>
       <div>
         <Button type="submit" variant="outline" size="sm" loading={save.isPending} disabled={!changed || !rateValid}>Сохранить</Button>
       </div>
@@ -255,23 +284,24 @@ function ProfileForm({ user, onSaved }: { user: AdminUser; onSaved(saved: AdminU
 function AccessUntilForm({ user, onSaved }: { user: AdminUser; onSaved(saved: AdminUser): void }) {
   const toast = useToast();
   const savedEnd = accessEndFields(user.accessUntil);
-  const [end, setEnd] = useState(savedEnd);
+  const [draftEnd, setDraftEnd] = useState<AccessEnd | null>(null);
+  const end = draftEnd ?? savedEnd;
   const iso = accessEndIso(end);
   const save = useMutation({
     mutationFn: (accessUntil: string | null) => updateUser(user.id, { accessUntil }),
     onSuccess: (saved) => {
-      setEnd(accessEndFields(saved.accessUntil));
+      setDraftEnd(null);
       onSaved(saved);
       toast.show({ message: saved.accessUntil ? "Срок доступа сохранён" : "Доступ сделан бессрочным" });
     },
   });
   const status = user.accessUntil ? `${new Date(user.accessUntil).getTime() <= Date.now() ? "Закончился" : "До"} ${formatDate(user.accessUntil)}` : "Бессрочно";
-  const unchanged = !iso || (end.date === savedEnd.date && end.time === savedEnd.time);
+  const unchanged = !draftEnd || !iso || (end.exactIso ? end.exactIso === user.accessUntil : end.date === savedEnd.date && end.time === savedEnd.time);
 
   return (
     <form className="flex flex-col items-start gap-2.5" onSubmit={(e) => { e.preventDefault(); if (!unchanged && !save.isPending) save.mutate(iso); }} data-testid="admin-access-until">
       <h3 className="m-0 text-base font-semibold">Срок доступа: {status}</h3>
-      <AccessEndFields label="До какого дня" value={end} onChange={setEnd} disabled={save.isPending} />
+      <AccessEndFields label="До какого дня" value={end} onChange={setDraftEnd} disabled={save.isPending} />
       <div className="flex flex-wrap gap-2">
         <Button type="submit" variant="outline" size="sm" loading={save.isPending && save.variables !== null} disabled={unchanged || save.isPending}>
           Сохранить срок

@@ -309,4 +309,29 @@ describe("админ: стартовый набор и новинки", () => {
     const boss = await loginAs(testDb.current.db, { role: "admin" });
     expect((await admin("/image/novelty", "PUT", boss, { modelId: "kling-4.0", on: true })).status).toBe(422);
   });
+
+  it("админ без keySetId получает полный каталог картинок и видео в GET /api/admin/models", async () => {
+    const bossWithoutKeySet = await loginAs(testDb.current.db, { role: "admin", keySetId: null });
+    const bootRes = await world.app.request("/api/bootstrap", { headers: bossWithoutKeySet.headers });
+    expect(bootRes.status).toBe(200);
+    const boot = (await bootRes.json()) as { catalog: { models: unknown[]; video: { models: unknown[] } } };
+    expect(boot.catalog.models).toEqual([]);
+    expect(boot.catalog.video.models).toEqual([]);
+
+    const res = await admin("", "GET", bossWithoutKeySet);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as AdminModelsDto & {
+      catalog?: {
+        markup: number;
+        models: { id: string }[];
+        priceTable: { models: Record<string, unknown> };
+        video: { models: { id: string }[] };
+      };
+    };
+    expect(body.catalog).toBeDefined();
+    expect(body.catalog!.markup).toBe(1);
+    expect(body.catalog!.models.map((m) => m.id)).toContain("gpt-image-2.5-sunburst");
+    expect(body.catalog!.priceTable.models["gpt-image-2.5-sunburst"]).toBeDefined();
+    expect(body.catalog!.video.models.map((m) => m.id)).toContain("kling-4.0");
+  });
 });

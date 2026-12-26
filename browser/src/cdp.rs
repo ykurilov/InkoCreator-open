@@ -6,7 +6,7 @@
 //! - fingerprint capture opens an isolated background tab fulfilled locally via `Fetch.fulfillRequest`
 //!   (0 bytes of external network traffic, real Secure Context) and always closes the tab on exit.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -57,6 +57,45 @@ pub struct CdpVersionInfo {
     pub user_agent: Option<String>,
 }
 
+/// Strictly validates that `webSocketDebuggerUrl` uses `ws://`, a literal loopback IP
+/// (`127.0.0.1` or `[::1]`), no userinfo credentials, and the exact expected `debug_port`.
+pub fn validate_cdp_ws_url(ws_url: &str, expected_port: u16) -> Result<url::Url, CdpError> {
+    let parsed = url::Url::parse(ws_url.trim()).map_err(|e| {
+        CdpError::InvalidResponse(format!("invalid webSocketDebuggerUrl '{ws_url}': {e}"))
+    })?;
+    if parsed.scheme() != "ws" {
+        return Err(CdpError::InvalidResponse(format!(
+            "disallowed webSocketDebuggerUrl scheme '{}'",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CdpError::InvalidResponse(
+            "webSocketDebuggerUrl must not contain userinfo".to_owned(),
+        ));
+    }
+    let is_loopback_ip = matches!(
+        parsed.host(),
+        Some(url::Host::Ipv4(ip)) if ip == std::net::Ipv4Addr::LOCALHOST
+    ) || matches!(
+        parsed.host(),
+        Some(url::Host::Ipv6(ip)) if ip == std::net::Ipv6Addr::LOCALHOST
+    );
+    if !is_loopback_ip {
+        return Err(CdpError::InvalidResponse(format!(
+            "non-loopback host in webSocketDebuggerUrl: {:?}",
+            parsed.host_str()
+        )));
+    }
+    if parsed.port() != Some(expected_port) {
+        return Err(CdpError::InvalidResponse(format!(
+            "webSocketDebuggerUrl port {:?} does not match expected debug_port {expected_port}",
+            parsed.port()
+        )));
+    }
+    Ok(parsed)
+}
+
 /// Fetches `http://127.0.0.1:<debug_port>/json/version` bypassing any system proxy.
 pub async fn fetch_cdp_version(
     debug_port: u16,
@@ -87,14 +126,7 @@ pub async fn fetch_cdp_version(
         .map_err(|_| CdpError::Timeout(format!("reading JSON from {url}")))?
         .map_err(|e| CdpError::InvalidResponse(e.to_string()))?;
 
-    if !info.web_socket_debugger_url.starts_with("ws://")
-        && !info.web_socket_debugger_url.starts_with("wss://")
-    {
-        return Err(CdpError::InvalidResponse(format!(
-            "unexpected webSocketDebuggerUrl: '{}'",
-            info.web_socket_debugger_url
-        )));
-    }
+    validate_cdp_ws_url(&info.web_socket_debugger_url, debug_port)?;
 
     Ok(info)
 }
@@ -152,7 +184,8 @@ pub async fn graceful_browser_close(debug_port: u16, timeout: Duration) -> Resul
     let deadline = Instant::now() + timeout;
     let version = fetch_cdp_version(debug_port, timeout.min(Duration::from_millis(1500))).await?;
     let rem = remaining_or_timeout(deadline, "Browser.close connect")?;
-    let mut conn = CdpConnection::connect(&version.web_socket_debugger_url, rem).await?;
+    let mut conn =
+        CdpConnection::connect_for_port(debug_port, &version.web_socket_debugger_url, rem).await?;
 
     let rem = remaining_or_timeout(deadline, "Browser.close send")?;
     match conn.send_command("Browser.close", json!({}), None, rem).await {
@@ -180,7 +213,8 @@ pub async fn open_url_via_cdp(
     let deadline = Instant::now() + timeout;
     let version = fetch_cdp_version(debug_port, timeout.min(Duration::from_secs(3))).await?;
     let rem = remaining_or_timeout(deadline, "open_url connect")?;
-    let mut conn = CdpConnection::connect(&version.web_socket_debugger_url, rem).await?;
+    let mut conn =
+        CdpConnection::connect_for_port(debug_port, &version.web_socket_debugger_url, rem).await?;
 
     if !new_tab {
         let rem = remaining_or_timeout(deadline, "Target.getTargets")?;
@@ -269,7 +303,9 @@ pub async fn open_url_via_cdp(
 pub async fn raise_browser_window(debug_port: u16, pid: Option<u32>) -> Result<(), CdpError> {
     let timeout = Duration::from_secs(5);
     let version = fetch_cdp_version(debug_port, Duration::from_secs(2)).await?;
-    let mut conn = CdpConnection::connect(&version.web_socket_debugger_url, timeout).await?;
+    let mut conn =
+        CdpConnection::connect_for_port(debug_port, &version.web_socket_debugger_url, timeout)
+            .await?;
 
     let targets_val = conn
         .send_command("Target.getTargets", json!({}), None, timeout)
@@ -450,7 +486,9 @@ pub fn spawn_window_fit_watcher(
             }
         };
 
-        let mut conn = match CdpConnection::connect(&ws_url, Duration::from_secs(3)).await {
+        let mut conn =
+            match CdpConnection::connect_for_port(debug_port, &ws_url, Duration::from_secs(3)).await
+            {
             Ok(c) => c,
             Err(err) => {
                 tracing::debug!(debug_port, error = %err, "window_fit failed to connect browser WS");
@@ -626,6 +664,275 @@ pub fn spawn_window_fit_watcher(
     })
 }
 
+/// Spawns a long-lived background watcher that connects to the browser-level CDP WebSocket,
+/// enables `Target.setAutoAttach({ autoAttach: true, waitForDebuggerOnStart: false, flatten: true })`
+/// (strictly WITHOUT `Runtime.enable`), applies `Emulation.setGeolocationOverride` to all current
+/// and newly created non-DevTools page targets, and keeps flattened sessions alive so Chromium
+/// does not reset the override on detach. Stops cleanly when `cancel_token` is cancelled.
+pub fn spawn_geolocation_watcher(
+    debug_port: u16,
+    latitude: f64,
+    longitude: f64,
+    accuracy: f64,
+    cancel_token: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let safe_accuracy = if accuracy.is_finite() && accuracy > 0.0 {
+        accuracy
+    } else {
+        35.0
+    };
+    tokio::spawn(async move {
+        let mut consecutive_connect_failures = 0u32;
+        while !cancel_token.is_cancelled() {
+            let conn_res = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => break,
+                res = async {
+                    let version = fetch_cdp_version(debug_port, Duration::from_secs(2)).await?;
+                    CdpConnection::connect_for_port(
+                        debug_port,
+                        &version.web_socket_debugger_url,
+                        Duration::from_secs(3),
+                    )
+                    .await
+                } => res,
+            };
+            let mut conn = match conn_res {
+                Ok(c) => {
+                    consecutive_connect_failures = 0;
+                    c
+                }
+                Err(err) => {
+                    consecutive_connect_failures += 1;
+                    tracing::debug!(
+                        debug_port,
+                        attempt = consecutive_connect_failures,
+                        error = %err,
+                        "geolocation watcher failed to connect to CDP"
+                    );
+                    if consecutive_connect_failures >= 5 {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+                    }
+                }
+            };
+
+            let auto_attach_res = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => break,
+                res = conn.send_command(
+                    "Target.setAutoAttach",
+                    json!({
+                        "autoAttach": true,
+                        "waitForDebuggerOnStart": false,
+                        "flatten": true,
+                    }),
+                    None,
+                    Duration::from_secs(5),
+                ) => res,
+            };
+            if let Err(err) = auto_attach_res {
+                tracing::debug!(
+                    debug_port,
+                    error = %err,
+                    "geolocation watcher Target.setAutoAttach failed"
+                );
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+                }
+            }
+
+            let mut applied_sessions: HashSet<String> = HashSet::new();
+            let mut attached_targets: HashSet<String> = HashSet::new();
+
+            // Drain any Target.attachedToTarget events buffered during Target.setAutoAttach.
+            let mut buffered_failed = false;
+            let mut buffered = std::mem::take(&mut conn.buffered_events);
+            while let Some(ev) = buffered.pop_front() {
+                if handle_geo_watcher_event(
+                    &mut conn,
+                    &ev,
+                    latitude,
+                    longitude,
+                    safe_accuracy,
+                    &mut applied_sessions,
+                    &mut attached_targets,
+                )
+                .await
+                .is_err()
+                {
+                    buffered_failed = true;
+                    break;
+                }
+            }
+            if buffered_failed {
+                if !cancel_token.is_cancelled() {
+                    tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+                    }
+                }
+                break;
+            }
+
+            // Also attach any already-open non-DevTools page targets not yet reported by setAutoAttach.
+            let targets_res = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => break,
+                res = conn.send_command("Target.getTargets", json!({}), None, Duration::from_secs(5)) => res,
+            };
+            if let Ok(targets) = targets_res {
+                for (target_id, _) in list_non_devtools_pages(&targets) {
+                    if attached_targets.contains(&target_id) {
+                        continue;
+                    }
+                    let attached = tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => break,
+                        res = conn.send_command(
+                            "Target.attachToTarget",
+                            json!({ "targetId": target_id, "flatten": true }),
+                            None,
+                            Duration::from_secs(5),
+                        ) => res,
+                    };
+                    if let Ok(val) = attached {
+                        if let Some(sid) = val.get("sessionId").and_then(Value::as_str) {
+                            attached_targets.insert(target_id);
+                            if applied_sessions.insert(sid.to_owned()) {
+                                let _ = conn
+                                    .send_raw_command(
+                                        "Emulation.setGeolocationOverride",
+                                        json!({
+                                            "latitude": latitude,
+                                            "longitude": longitude,
+                                            "accuracy": safe_accuracy,
+                                        }),
+                                        Some(sid),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Stay attached and listen for newly created page targets until cancelled or socket closes.
+            while !cancel_token.is_cancelled() {
+                let msg = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => break,
+                    res = conn.next_message(Duration::from_secs(60)) => res,
+                };
+                match msg {
+                    Ok(ev) => {
+                        if handle_geo_watcher_event(
+                            &mut conn,
+                            &ev,
+                            latitude,
+                            longitude,
+                            safe_accuracy,
+                            &mut applied_sessions,
+                            &mut attached_targets,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(CdpError::Timeout(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+
+            if !cancel_token.is_cancelled() {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
+            }
+        }
+    })
+}
+
+async fn handle_geo_watcher_event(
+    conn: &mut CdpConnection,
+    ev: &Value,
+    latitude: f64,
+    longitude: f64,
+    accuracy: f64,
+    applied_sessions: &mut HashSet<String>,
+    attached_targets: &mut HashSet<String>,
+) -> Result<(), CdpError> {
+    let method = ev.get("method").and_then(Value::as_str).unwrap_or("");
+    match method {
+        "Target.attachedToTarget" => {
+            let params = ev.get("params");
+            let session_id = params
+                .and_then(|p| p.get("sessionId"))
+                .and_then(Value::as_str);
+            let target_info = params.and_then(|p| p.get("targetInfo"));
+            let target_type = target_info
+                .and_then(|t| t.get("type"))
+                .and_then(Value::as_str);
+            let target_url = target_info
+                .and_then(|t| t.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let target_id = target_info
+                .and_then(|t| t.get("targetId"))
+                .and_then(Value::as_str);
+            if target_type == Some("page") && !target_url.starts_with("devtools://") {
+                if let Some(tid) = target_id {
+                    attached_targets.insert(tid.to_owned());
+                }
+                if let Some(sid) = session_id {
+                    if applied_sessions.insert(sid.to_owned()) {
+                        conn.send_raw_command(
+                            "Emulation.setGeolocationOverride",
+                            json!({
+                                "latitude": latitude,
+                                "longitude": longitude,
+                                "accuracy": accuracy,
+                            }),
+                            Some(sid),
+                        )
+                        .await?;
+                    }
+                }
+            } else if let Some(sid) = session_id {
+                // Immediately detach non-page / DevTools targets (workers, service workers, etc.)
+                // so we never accumulate leaked sessions.
+                conn.send_raw_command(
+                    "Target.detachFromTarget",
+                    json!({ "sessionId": sid }),
+                    None,
+                )
+                .await?;
+            }
+        }
+        "Target.detachedFromTarget" => {
+            if let Some(sid) = ev.pointer("/params/sessionId").and_then(Value::as_str) {
+                applied_sessions.remove(sid);
+            }
+            if let Some(tid) = ev.pointer("/params/targetId").and_then(Value::as_str) {
+                attached_targets.remove(tid);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Captures a 23-field [`ObservedFingerprint`] inside a freshly created, isolated background tab
 /// navigated to a locally fulfilled HTTPS Secure Context (`0` bytes sent to the network).
 ///
@@ -637,7 +944,8 @@ pub async fn capture_fingerprint_via_cdp(
     let deadline = Instant::now() + timeout;
     let version = fetch_cdp_version(debug_port, timeout.min(Duration::from_secs(3))).await?;
     let rem = remaining_or_timeout(deadline, "connect browser WS")?;
-    let mut conn = CdpConnection::connect(&version.web_socket_debugger_url, rem).await?;
+    let mut conn =
+        CdpConnection::connect_for_port(debug_port, &version.web_socket_debugger_url, rem).await?;
 
     let rem = remaining_or_timeout(deadline, "Target.createTarget")?;
     let created = conn
@@ -853,7 +1161,9 @@ pub async fn get_browser_histogram_sum(
 ) -> Result<Option<i64>, CdpError> {
     let timeout = Duration::from_secs(5);
     let version = fetch_cdp_version(debug_port, Duration::from_secs(2)).await?;
-    let mut conn = CdpConnection::connect(&version.web_socket_debugger_url, timeout).await?;
+    let mut conn =
+        CdpConnection::connect_for_port(debug_port, &version.web_socket_debugger_url, timeout)
+            .await?;
 
     let result = conn
         .send_command(
@@ -889,10 +1199,15 @@ struct CdpConnection {
 }
 
 impl CdpConnection {
-    async fn connect(ws_url: &str, timeout: Duration) -> Result<Self, CdpError> {
-        let (ws, _) = tokio::time::timeout(timeout, connect_async(ws_url))
+    async fn connect_for_port(
+        expected_port: u16,
+        ws_url: &str,
+        timeout: Duration,
+    ) -> Result<Self, CdpError> {
+        let validated = validate_cdp_ws_url(ws_url, expected_port)?;
+        let (ws, _) = tokio::time::timeout(timeout, connect_async(validated.as_str()))
             .await
-            .map_err(|_| CdpError::Timeout(format!("WS connect to {ws_url}")))?
+            .map_err(|_| CdpError::Timeout(format!("WS connect to {validated}")))?
             .map_err(|e| CdpError::WebSocket(e.to_string()))?;
 
         Ok(Self {
@@ -1004,6 +1319,26 @@ fn remaining_or_timeout(deadline: Instant, context: &str) -> Result<Duration, Cd
     } else {
         Ok(deadline.saturating_duration_since(now))
     }
+}
+
+fn list_non_devtools_pages(targets_result: &Value) -> Vec<(String, String)> {
+    let Some(infos) = targets_result.get("targetInfos").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    infos
+        .iter()
+        .filter_map(|t| {
+            if t.get("type").and_then(Value::as_str) != Some("page") {
+                return None;
+            }
+            let url = t.get("url").and_then(Value::as_str).unwrap_or("");
+            if url.starts_with("devtools://") {
+                return None;
+            }
+            let id = t.get("targetId").and_then(Value::as_str)?;
+            Some((id.to_owned(), url.to_owned()))
+        })
+        .collect()
 }
 
 fn pick_page_target_id(targets_result: &Value) -> Option<String> {
@@ -1409,5 +1744,172 @@ mod tests {
         assert!(window_fit_should_stop(&timeout, WINDOW_FIT_MAX_CONSECUTIVE_ERRORS));
         let closed = CdpError::WebSocket("CDP WebSocket closed".to_owned());
         assert!(window_fit_should_stop(&closed, 1));
+    }
+
+    #[tokio::test]
+    async fn geolocation_watcher_uses_auto_attach_without_runtime_enable_and_cancels_cleanly() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        // Spawn a single loopback port serving both GET /json/version and WebSocket /devtools/browser/1
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = http_listener.local_addr().unwrap().port();
+        let received_methods: Arc<Mutex<Vec<(String, Option<String>, Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let methods_bg = Arc::clone(&received_methods);
+
+        let srv = tokio::spawn(async move {
+            // 1. Handle HTTP /json/version
+            let (mut http_sock, _) = http_listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = http_sock.read(&mut req_buf).await;
+            let body = format!(
+                r#"{{"Browser":"Chrome/159.0.0.0","webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/1"}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            http_sock.write_all(resp.as_bytes()).await.unwrap();
+            drop(http_sock);
+
+            // 2. Accept WebSocket CDP connection
+            let (ws_sock, _) = http_listener.accept().await.unwrap();
+            let mut ws = accept_async(ws_sock).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let method = v
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let sid = v
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let params = v.get("params").cloned().unwrap_or(Value::Null);
+                methods_bg.lock().unwrap().push((method.clone(), sid, params));
+
+                match method.as_str() {
+                    "Target.setAutoAttach" => {
+                        // Emit one page target and one service_worker target before responding
+                        let page_ev = json!({
+                            "method": "Target.attachedToTarget",
+                            "params": {
+                                "sessionId": "sid-page-1",
+                                "targetInfo": { "targetId": "tid-page-1", "type": "page", "url": "https://example.com/" }
+                            }
+                        });
+                        let sw_ev = json!({
+                            "method": "Target.attachedToTarget",
+                            "params": {
+                                "sessionId": "sid-sw-1",
+                                "targetInfo": { "targetId": "tid-sw-1", "type": "service_worker", "url": "https://example.com/sw.js" }
+                            }
+                        });
+                        ws.send(Message::Text(page_ev.to_string().into()))
+                            .await
+                            .unwrap();
+                        ws.send(Message::Text(sw_ev.to_string().into()))
+                            .await
+                            .unwrap();
+                        let reply = json!({ "id": id, "result": {} });
+                        ws.send(Message::Text(reply.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    "Target.getTargets" => {
+                        let reply = json!({ "id": id, "result": { "targetInfos": [] } });
+                        ws.send(Message::Text(reply.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    _ => {
+                        let reply = json!({ "id": id, "result": {} });
+                        let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                    }
+                }
+            }
+        });
+
+        let cancel = CancellationToken::new();
+        let handle = spawn_geolocation_watcher(port, 52.52, 13.405, 50.0, cancel.clone());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let count = received_methods
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _, _)| {
+                    m == "Emulation.setGeolocationOverride" || m == "Target.detachFromTarget"
+                })
+                .count();
+            if count >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("watcher must stop cleanly on cancellation")
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), srv).await;
+
+        let calls = received_methods.lock().unwrap();
+        assert!(
+            calls.iter().any(|(m, _, p)| {
+                m == "Target.setAutoAttach" && p.get("flatten") == Some(&json!(true))
+            }),
+            "must enable Target.setAutoAttach with flatten: true"
+        );
+        assert!(
+            !calls.iter().any(|(m, _, _)| m == "Runtime.enable"),
+            "must NEVER call Runtime.enable"
+        );
+        assert!(
+            calls.iter().any(|(m, sid, p)| {
+                m == "Emulation.setGeolocationOverride"
+                    && sid.as_deref() == Some("sid-page-1")
+                    && p.get("latitude") == Some(&json!(52.52))
+                    && p.get("longitude") == Some(&json!(13.405))
+            }),
+            "must set geolocation override on attached page session"
+        );
+        assert!(
+            calls.iter().any(|(m, _, p)| {
+                m == "Target.detachFromTarget" && p.get("sessionId") == Some(&json!("sid-sw-1"))
+            }),
+            "must immediately detach non-page targets"
+        );
+    }
+
+    #[test]
+    fn validate_cdp_ws_url_enforces_strict_loopback_ws_port_and_no_userinfo() {
+        assert!(validate_cdp_ws_url("ws://127.0.0.1:9333/devtools/browser/abc", 9333).is_ok());
+        assert!(validate_cdp_ws_url("ws://[::1]:9333/devtools/browser/abc", 9333).is_ok());
+
+        for bad in [
+            "wss://127.0.0.1:9333/devtools/browser/abc",
+            "http://127.0.0.1:9333/devtools/browser/abc",
+            "ws://127.0.0.1:9334/devtools/browser/abc",
+            "ws://127.0.0.1/devtools/browser/abc",
+            "ws://localhost:9333/devtools/browser/abc",
+            "ws://10.0.0.1:9333/devtools/browser/abc",
+            "ws://evil.example.com:9333/devtools/browser/abc",
+            "ws://user:pass@127.0.0.1:9333/devtools/browser/abc",
+            "ws://user@127.0.0.1:9333/devtools/browser/abc",
+            "not-a-url",
+        ] {
+            assert!(
+                validate_cdp_ws_url(bad, 9333).is_err(),
+                "expected validate_cdp_ws_url to reject '{bad}'"
+            );
+        }
     }
 }

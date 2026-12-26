@@ -227,8 +227,13 @@ export const keySetRoutes: ModuleRoutes = (app, deps) => {
         try {
           const st = await createAntidebotClient({ baseUrl }).mcpStatus(row.elevenlabsMcpProfileId, mcpToken.value);
           const safeErr = sanitizeSecretText(st.last_error, [mcpToken.value]);
+          const skipStatusUpdate = st.status === "pending";
           const [updated] = await deps.db.update(keySets)
-            .set({ elevenlabsMcpLastStatus: st.status, elevenlabsMcpLastError: safeErr, elevenlabsMcpProxyExitIp: st.proxy_exit_ip ?? row.elevenlabsMcpProxyExitIp, elevenlabsMcpCheckedAt: deps.clock.now() })
+            .set({
+              elevenlabsMcpProxyExitIp: st.proxy_exit_ip ?? row.elevenlabsMcpProxyExitIp,
+              elevenlabsMcpCheckedAt: deps.clock.now(),
+              ...(skipStatusUpdate ? {} : { elevenlabsMcpLastStatus: st.status, elevenlabsMcpLastError: safeErr }),
+            })
             .where(and(
               eq(keySets.id, id),
               eq(keySets.elevenlabsMcpProfileId, row.elevenlabsMcpProfileId),
@@ -237,7 +242,7 @@ export const keySetRoutes: ModuleRoutes = (app, deps) => {
               notPending,
             ))
             .returning({ id: keySets.id });
-          if (updated && st.status !== row.elevenlabsMcpLastStatus) await invalidateAndNotify(id);
+          if (updated && !skipStatusUpdate && st.status !== row.elevenlabsMcpLastStatus) await invalidateAndNotify(id);
           if (st.status === "quarantined" || st.proxy_status === "quarantined") addEl(`прокси профиля Antidebot в карантине${safeErr ? ` (${safeErr})` : ""} — замените прокси или проверьте его, затем нажмите «Восстановить подключение»`);
           else if (st.status !== "connected") addEl(`MCP-подключение ElevenLabs не активно (статус: ${st.status}${safeErr ? `, ${safeErr}` : ""}) — нажмите «Восстановить подключение»`);
         } catch (error) {
@@ -252,6 +257,10 @@ export const keySetRoutes: ModuleRoutes = (app, deps) => {
   app.post("/api/admin/key-sets/:id/antidebot/profile", async (c) => {
     const id = idParam(c), { client } = requireAntidebot(deps);
     const row = assertEditable(await keySetRow(deps.db, id));
+    const initialProfileId = row.elevenlabsMcpProfileId;
+    const initialToken = row.elevenlabsMcpToken;
+    const initialLastStatus = row.elevenlabsMcpLastStatus;
+    const initialCheckedAt = row.elevenlabsMcpCheckedAt?.getTime() ?? null;
     const body = antidebotProfileBodySchema.parse(await readJson(c));
     let candidates: string[];
     try { candidates = parseProxyInput(body.proxy, body.protocol); } catch (error) {
@@ -284,18 +293,29 @@ export const keySetRoutes: ModuleRoutes = (app, deps) => {
     let updated: KeySetRow;
     let replacedProfileId: string | null = null;
     try {
-      const txRes = await withTransaction(deps.db, async (tx) => {
-        const locked = assertEditable(await lockKeySet(tx, id));
-        const now = deps.clock.now();
-        if (await hasRunningKeySetWorks(tx, id, now)) throw new HttpError(409, "conflict", busyMsg);
-        await clearKeySetProviderMedia(tx, id, "elevenlabs");
-        const [saved] = await tx.update(keySets).set({
-          ...MCP_CLEAR_FIELDS, elevenlabsMode: "mcp", elevenlabsMcpProfileId: selectedId,
-          elevenlabsMcpProxyExitIp: selectedCheck.exit_ip ?? null, elevenlabsMcpProxyCountry: selectedCheck.country ?? null,
-          elevenlabsMcpCheckedAt: now, updatedAt: now,
-        }).where(eq(keySets.id, id)).returning();
-        return { saved: saved!, replacedProfileId: locked.elevenlabsMcpProfileId };
-      });
+      const txRes = await withKeySetAdvisoryLock(deps.db, "inko_mcp_finalize", id, (lockedDb) =>
+        withTransaction(lockedDb, async (tx) => {
+          const locked = assertEditable(await lockKeySet(tx, id));
+          const lockedCheckedAt = locked.elevenlabsMcpCheckedAt?.getTime() ?? null;
+          if (
+            locked.elevenlabsMcpProfileId !== initialProfileId ||
+            locked.elevenlabsMcpToken !== initialToken ||
+            (locked.elevenlabsMcpLastStatus === "pending" &&
+              (initialLastStatus !== "pending" || lockedCheckedAt !== initialCheckedAt))
+          ) {
+            throw new HttpError(409, "conflict", "Профиль Antidebot уже изменился — обновите страницу");
+          }
+          const now = deps.clock.now();
+          if (await hasRunningKeySetWorks(tx, id, now)) throw new HttpError(409, "conflict", busyMsg);
+          await clearKeySetProviderMedia(tx, id, "elevenlabs");
+          const [saved] = await tx.update(keySets).set({
+            ...MCP_CLEAR_FIELDS, elevenlabsMode: "mcp", elevenlabsMcpProfileId: selectedId,
+            elevenlabsMcpProxyExitIp: selectedCheck.exit_ip ?? null, elevenlabsMcpProxyCountry: selectedCheck.country ?? null,
+            elevenlabsMcpCheckedAt: now, updatedAt: now,
+          }).where(eq(keySets.id, id)).returning();
+          return { saved: saved!, replacedProfileId: locked.elevenlabsMcpProfileId };
+        }),
+      );
       updated = txRes.saved;
       replacedProfileId = txRes.replacedProfileId;
     } catch (error) { await client.deleteProfile(selectedId).catch(() => {}); throw error; }
@@ -470,17 +490,20 @@ export const keySetRoutes: ModuleRoutes = (app, deps) => {
     const cipher = cipherOf(deps.config);
     const busyMsg = "У набора есть генерации в работе — перевыпустить токен можно, когда они закончатся";
 
-    const { statusRes, saved: updated, applied } = await withKeySetAdvisoryLock(deps.db, "inko_mcp_finalize", id, async (lockedDb) => {
+    const { statusRes, saved: updated, browserStopped } = await withKeySetAdvisoryLock(deps.db, "inko_mcp_finalize", id, async (lockedDb) => {
       const statusRes = await withAntidebot(() => client.mcpStatus(profileId), "Не удалось получить статус MCP в Antidebot");
       if (statusRes.status !== "connected") {
-        return { statusRes, saved: (await keySetRow(lockedDb, id)) ?? initialRow, applied: false };
+        return { statusRes, saved: (await keySetRow(lockedDb, id)) ?? initialRow, browserStopped: false };
       }
 
       const pre = await withTransaction(lockedDb, async (tx) => {
         const current = assertEditable(await lockKeySet(tx, id));
         if (current.elevenlabsMcpProfileId !== profileId) return { rotate: false as const, saved: current };
         const hadUsableToken = hasUsableMcpToken(cipher, current);
-        if (!force && ((current.elevenlabsMcpLastStatus === "connected" && hadUsableToken) || current.elevenlabsMcpLastStatus !== "pending")) {
+        const canFinalizeWithoutForce =
+          current.elevenlabsMcpLastStatus === "pending" ||
+          (!hadUsableToken && current.elevenlabsMcpLastStatus === "error");
+        if (!force && !canFinalizeWithoutForce) {
           return { rotate: false as const, saved: current };
         }
         if ((force || hadUsableToken) && (await hasRunningKeySetWorks(tx, id, deps.clock.now()))) {
@@ -501,7 +524,7 @@ export const keySetRoutes: ModuleRoutes = (app, deps) => {
           markedPending,
         };
       });
-      if (!pre.rotate) return { statusRes, saved: pre.saved, applied: false };
+      if (!pre.rotate) return { statusRes, saved: pre.saved, browserStopped: false };
       if (pre.markedPending) await invalidateAndNotify(id, lockedDb);
 
       const rotated = await withAntidebot(async () => {
@@ -554,28 +577,31 @@ export const keySetRoutes: ModuleRoutes = (app, deps) => {
         }).where(eq(keySets.id, id)).returning();
         return { saved: nextRow!, applied: true };
       });
-      return { statusRes, saved: done.saved, applied: done.applied };
+      let browserStopped = false;
+      if (done.applied) {
+        await invalidateAndNotify(id, lockedDb);
+        browserStopped = await client.stopProfile(profileId).then(() => true, () => false);
+      }
+      return { statusRes, saved: done.saved, browserStopped };
     });
 
-    let browserStopped = false;
-    if (applied) {
-      await invalidateAndNotify(id);
-      browserStopped = await client.stopProfile(profileId).then(() => true, () => false);
-    }
     return c.json(await mcpStatusResponse(deps, statusRes, updated, browserStopped));
   });
 
   app.post("/api/admin/key-sets/:id/antidebot/mcp/disconnect", async (c) => {
     const id = idParam(c), { client } = requireAntidebot(deps);
-    const { updated, profileId } = await withTransaction(deps.db, async (tx) => {
-      const locked = assertEditable(await lockKeySet(tx, id)), lockedProfileId = requireProfileId(locked), now = deps.clock.now();
-      if (await hasRunningKeySetWorks(tx, id, now)) throw new HttpError(409, "conflict", "У набора есть генерации в работе — отключить MCP можно, когда они закончатся");
-      await clearKeySetProviderMedia(tx, id, "elevenlabs");
-      const [saved] = await tx.update(keySets).set({ ...MCP_CLEAR_FIELDS, elevenlabsMcpCheckedAt: now, updatedAt: now }).where(eq(keySets.id, id)).returning();
-      return { updated: saved!, profileId: lockedProfileId };
+    const updated = await withKeySetAdvisoryLock(deps.db, "inko_mcp_finalize", id, async (lockedDb) => {
+      const { saved, profileId } = await withTransaction(lockedDb, async (tx) => {
+        const locked = assertEditable(await lockKeySet(tx, id)), lockedProfileId = requireProfileId(locked), now = deps.clock.now();
+        if (await hasRunningKeySetWorks(tx, id, now)) throw new HttpError(409, "conflict", "У набора есть генерации в работе — отключить MCP можно, когда они закончатся");
+        await clearKeySetProviderMedia(tx, id, "elevenlabs");
+        const [cleared] = await tx.update(keySets).set({ ...MCP_CLEAR_FIELDS, elevenlabsMcpCheckedAt: now, updatedAt: now }).where(eq(keySets.id, id)).returning();
+        return { saved: cleared!, profileId: lockedProfileId };
+      });
+      await invalidateAndNotify(id, lockedDb);
+      await withAntidebot(() => client.mcpDisconnect(profileId), "Не удалось отключить MCP в Antidebot");
+      return saved;
     });
-    await invalidateAndNotify(id);
-    await withAntidebot(() => client.mcpDisconnect(profileId), "Не удалось отключить MCP в Antidebot");
     return c.json({ disconnected: true, keySet: await oneAdminKeySet(deps, updated) } satisfies AntidebotMcpDisconnectResponse);
   });
 

@@ -148,6 +148,8 @@ export const users = pgTable(
     creditCurrency: text("credit_currency", { enum: ["RUB", "USD", "EUR"] }),
     /** Своя наценка клиента; нет — общая из настроек сервиса. */
     priceMarkup: doublePrecision("price_markup"),
+    /** Персональный доступ клиента к клиентскому MCP-серверу; у админов включён всегда. */
+    mcpEnabled: boolean("mcp_enabled").notNull().default(false),
   },
   (t) => [
     check("users_balance_non_negative", sql`${t.balance} >= 0`),

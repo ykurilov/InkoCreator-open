@@ -1,14 +1,23 @@
+import { CaretDownIcon } from "@phosphor-icons/react";
 import { useMutation } from "@tanstack/react-query";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { useSearch } from "wouter";
-import { Banner, Button, Card, Chip, Dialog, EmptyState, Select, Skeleton, Switch, Textarea, TextField } from "@ykurilov/ds-react";
+import { Banner, Button, Chip, Dialog, EmptyState, Icon, Select, Skeleton, Switch, Textarea, TextField } from "@ykurilov/ds-react";
 import type { AdminKeySet, CreateKeySetBody, KeyCheckResponse, KeySetResponse, UpdateKeySetBody } from "@shared/api/key-sets";
 import { checkKeySet, createAntidebotProfile, createKeySet, deleteKeySet, updateKeySet } from "./admin-api";
 import { ErrorBanner, ProxyFields, QueryLoadError, useAdminRefresh, type ProxyProtocol } from "./admin-ui";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { KeySetBoundUsersTable } from "./KeySetBoundUsersTable";
 import { McpKeySetSection } from "./McpKeySetSection";
-import { mcpConnectionView, sortKeySetsByPriority } from "./mcp-status";
+import {
+  createKeySetExpansionState,
+  expandKeySet,
+  formatProxyLocation,
+  mcpConnectionView,
+  sortKeySetsByPriority,
+  syncKeySetExpansion,
+  toggleKeySetExpanded,
+} from "./mcp-status";
 import { useKeySetsResponse } from "./queries";
 
 const providerLabels = { elevenlabs: "ElevenLabs" } as const;
@@ -28,6 +37,17 @@ export function AdminKeySets() {
   const live = sortKeySetsByPriority(sets.filter((s) => !s.archived));
   const archived = sets.filter((s) => s.archived);
   const targetInArchived = Boolean(targetSetId && archived.some((s) => s.id === targetSetId));
+
+  const [expansion, setExpansion] = useState(() =>
+    syncKeySetExpansion(createKeySetExpansionState(), sets, targetSetId),
+  );
+
+  useEffect(() => {
+    setExpansion((cur) => syncKeySetExpansion(cur, sets, targetSetId));
+  }, [sets, targetSetId]);
+
+  const handleToggle = (id: string) => setExpansion((cur) => toggleKeySetExpanded(cur, id));
+  const handleCreated = (id: string) => setExpansion((cur) => expandKeySet(cur, id));
 
   return (
     <>
@@ -55,13 +75,15 @@ export function AdminKeySets() {
       ) : live.length === 0 ? (
         <EmptyState title="Наборов пока нет" description="Создайте набор с подключением ElevenLabs через онлайн-браузер и MCP, затем привяжите к нему клиентов" />
       ) : (
-        <div className="flex flex-col gap-4">
+        <div className="flex flex-col gap-2">
           {live.map((set) => (
             <KeySetCard
               key={set.id}
               keySet={set}
               antidebot={antidebot}
+              expanded={expansion.expandedIds.has(set.id)}
               highlighted={set.id === targetSetId}
+              onToggle={() => handleToggle(set.id)}
               onEdit={() => setEditing(set)}
             />
           ))}
@@ -73,7 +95,7 @@ export function AdminKeySets() {
           <summary className="cursor-pointer select-none text-sm font-semibold">
             В архиве ({archived.length})
           </summary>
-          <div className="mt-3 flex flex-col gap-3">
+          <div className="mt-3 flex flex-col gap-2">
             <p className="m-0 text-sm text-[var(--yk-muted)]">
               Удалены, но их начатые генерации ещё доводятся. Менять и привязывать к ним клиентов нельзя.
             </p>
@@ -82,7 +104,9 @@ export function AdminKeySets() {
                 key={set.id}
                 keySet={set}
                 antidebot={antidebot}
+                expanded={expansion.expandedIds.has(set.id)}
                 highlighted={set.id === targetSetId}
+                onToggle={() => handleToggle(set.id)}
                 onEdit={() => undefined}
               />
             ))}
@@ -91,22 +115,36 @@ export function AdminKeySets() {
       )}
 
       {editing && (
-        <KeySetDialog keySet={editing === "new" ? null : editing} antidebot={antidebot} onClose={() => setEditing(null)} onSaved={setNotice} />
+        <KeySetDialog
+          keySet={editing === "new" ? null : editing}
+          antidebot={antidebot}
+          onClose={() => setEditing(null)}
+          onSaved={setNotice}
+          onCreated={handleCreated}
+        />
       )}
     </>
   );
 }
 
 function KeySetCard({
-  keySet, antidebot, highlighted, onEdit,
+  keySet, antidebot, expanded, highlighted, onToggle, onEdit,
 }: {
-  keySet: AdminKeySet; antidebot: AntidebotStatus; highlighted: boolean; onEdit(): void;
+  keySet: AdminKeySet;
+  antidebot: AntidebotStatus;
+  expanded: boolean;
+  highlighted: boolean;
+  onToggle(): void;
+  onEdit(): void;
 }) {
   const refresh = useAdminRefresh();
-  const cardRef = useRef<HTMLDivElement | null>(null);
+  const cardRef = useRef<HTMLElement | null>(null);
+  const panelId = useId();
   const checkSignature = `${keySet.updatedAt}|${keySet.elevenlabsMcpProfileId ?? ""}|${keySet.elevenlabsMcpLastStatus ?? ""}`;
   const [checkState, setCheckState] = useState<{ signature: string; result: KeyCheckResponse } | null>(null);
   const [confirming, setConfirming] = useState<"disable" | "delete" | null>(null);
+  const [hasOpened, setHasOpened] = useState(expanded);
+  if (expanded && !hasOpened) setHasOpened(true);
   const mcpState = mcpConnectionView(keySet, false);
 
   useEffect(() => {
@@ -126,22 +164,68 @@ function KeySetCard({
   const remove = useMutation({ mutationFn: () => deleteKeySet(keySet.id), onSuccess: () => { setConfirming(null); refresh(); } });
 
   const checkResult = checkState?.signature === checkSignature ? checkState.result : null;
-  const maxUsers = keySet.elevenlabsMcpMaxUsers ?? 2;
-  const caption = `Мест занято: ${keySet.users} из ${maxUsers}`;
+  const maxUsers = keySet.elevenlabsMcpMaxUsers;
+  const proxyLocation = formatProxyLocation(keySet.elevenlabsMcpProxyExitIp, keySet.elevenlabsMcpProxyCountry);
 
   const statusNode = keySet.archived ? (
     <Chip tone="neutral">В архиве</Chip>
   ) : (
-    <div className="flex flex-wrap items-center gap-1.5">
+    <span className="flex flex-wrap items-center gap-1.5">
       <Chip tone={mcpState.tone}>{mcpState.label}</Chip>
       {!keySet.enabled && <Chip tone="danger">Выключен</Chip>}
-    </div>
+    </span>
   );
 
   return (
-    <div ref={cardRef} className={highlighted ? "rounded-xl ring-2 ring-[var(--yk-accent)] ring-offset-2" : undefined}>
-      <Card title={keySet.name} status={statusNode} caption={caption} data-testid="admin-key-set">
-        <div className="flex flex-col gap-3">
+    <section
+      ref={cardRef}
+      data-testid="admin-key-set"
+      className={`overflow-hidden rounded-[var(--yk-radius-lg)] border bg-[var(--yk-surface)] ${
+        highlighted
+          ? "border-[var(--yk-accent)] ring-2 ring-[var(--yk-accent)] ring-offset-2 ring-offset-[var(--yk-bg)]"
+          : "border-[var(--yk-border)]"
+      }`}
+    >
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-controls={panelId}
+        onClick={onToggle}
+        data-testid="admin-key-set-toggle"
+        className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-x-3 gap-y-2 border-0 bg-transparent px-4 py-3 text-left transition-colors hover:bg-[var(--yk-surface-2)] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--yk-accent)]"
+      >
+        <span className="flex min-w-0 flex-1 items-center gap-2.5">
+          <Icon
+            icon={CaretDownIcon}
+            size={16}
+            className={`shrink-0 text-[var(--yk-muted)] transition-transform duration-150 ${expanded ? "rotate-0" : "-rotate-90"}`}
+          />
+          <span className="flex min-w-0 flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+            <span className="break-words text-sm font-semibold text-[var(--yk-text)]">{keySet.name}</span>
+            <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-normal text-[var(--yk-muted)]">
+              {proxyLocation && (
+                <>
+                  <span className="font-mono">{proxyLocation}</span>
+                  <span aria-hidden="true">·</span>
+                </>
+              )}
+              <span className="tabular-nums">
+                {maxUsers === null ? `Мест занято: ${keySet.users} · без лимита` : `Мест: ${keySet.users} из ${maxUsers}`}
+              </span>
+            </span>
+          </span>
+        </span>
+        <span className="flex shrink-0 flex-wrap items-center gap-1.5">{statusNode}</span>
+      </button>
+
+      {hasOpened && (
+        <div
+          id={panelId}
+          hidden={!expanded}
+          aria-hidden={!expanded}
+          className={expanded ? "flex flex-col gap-3 border-t border-[var(--yk-border)] px-4 pb-4 pt-3.5" : "hidden"}
+          data-testid="admin-key-set-body"
+        >
           {keySet.note && <p className="m-0 whitespace-pre-wrap break-words text-sm">{keySet.note}</p>}
 
           {keySet.keyUnreadable && !keySet.archived && (
@@ -181,67 +265,73 @@ function KeySetCard({
             </Banner>
           ))}
         </div>
+      )}
 
-        <ConfirmDialog
-          open={confirming === "disable"}
-          title="Выключить набор?"
-          eyebrow="Выключение"
-          confirmLabel="Выключить"
-          tone="danger"
-          loading={toggle.isPending}
-          onClose={() => { setConfirming(null); toggle.reset(); }}
-          onConfirm={() => toggle.mutate(false)}
-        >
-          <p className="m-0">У набора клиентов: {keySet.users}. Пока он выключен, они не смогут запускать новые генерации. Уже начатые доведутся. Включить набор можно в любой момент.</p>
-          <ErrorBanner error={toggle.error} />
-        </ConfirmDialog>
+      <ConfirmDialog
+        open={confirming === "disable"}
+        title="Выключить набор?"
+        eyebrow="Выключение"
+        confirmLabel="Выключить"
+        tone="danger"
+        loading={toggle.isPending}
+        onClose={() => { setConfirming(null); toggle.reset(); }}
+        onConfirm={() => toggle.mutate(false)}
+      >
+        <p className="m-0">У набора клиентов: {keySet.users}. Пока он выключен, они не смогут запускать новые генерации. Уже начатые доведутся. Включить набор можно в любой момент.</p>
+        <ErrorBanner error={toggle.error} />
+      </ConfirmDialog>
 
-        <Dialog
-          open={confirming === "delete"}
-          onClose={() => { setConfirming(null); remove.reset(); }}
-          title="Удалить набор?"
-          eyebrow="Удаление"
-          actions={
-            keySet.users > 0 ? (
-              <Button variant="outline" onClick={() => { setConfirming(null); remove.reset(); }}>Понятно</Button>
-            ) : (
-              <>
-                <Button variant="outline" onClick={() => { setConfirming(null); remove.reset(); }}>Отмена</Button>
-                <Button variant="danger" loading={remove.isPending} onClick={() => remove.mutate()}>Удалить</Button>
-              </>
-            )
-          }
-        >
-          <div className="flex flex-col gap-2 text-sm">
-            {keySet.users > 0 ? (
-              <p className="m-0">
-                К набору привязаны клиенты ({keySet.users}). Сначала отвяжите клиентов в карточке набора выше — после этого набор можно будет удалить.
-              </p>
-            ) : (
-              <p className="m-0">
-                Если по набору не было генераций, он удалится совсем. Если были, уйдёт в архив: новые запуски закроются, а начатые доведутся его подключением.
-              </p>
-            )}
-            <ErrorBanner error={remove.error} />
-          </div>
-        </Dialog>
-      </Card>
-    </div>
+      <Dialog
+        open={confirming === "delete"}
+        onClose={() => { setConfirming(null); remove.reset(); }}
+        title="Удалить набор?"
+        eyebrow="Удаление"
+        actions={
+          keySet.users > 0 ? (
+            <Button variant="outline" onClick={() => { setConfirming(null); remove.reset(); }}>Понятно</Button>
+          ) : (
+            <>
+              <Button variant="outline" onClick={() => { setConfirming(null); remove.reset(); }}>Отмена</Button>
+              <Button variant="danger" loading={remove.isPending} onClick={() => remove.mutate()}>Удалить</Button>
+            </>
+          )
+        }
+      >
+        <div className="flex flex-col gap-2 text-sm">
+          {keySet.users > 0 ? (
+            <p className="m-0">
+              К набору привязаны клиенты ({keySet.users}). Сначала отвяжите клиентов в карточке набора выше — после этого набор можно будет удалить.
+            </p>
+          ) : (
+            <p className="m-0">
+              Если по набору не было генераций, он удалится совсем. Если были, уйдёт в архив: новые запуски закроются, а начатые доведутся его подключением.
+            </p>
+          )}
+          <ErrorBanner error={remove.error} />
+        </div>
+      </Dialog>
+    </section>
   );
 }
 
+type McpMaxUsersOption = "1" | "2" | "unlimited";
+
 type FormState = {
-  name: string; note: string; enabled: boolean; mcpMaxUsers: 1 | 2;
+  name: string; note: string; enabled: boolean; mcpMaxUsers: McpMaxUsersOption;
   initialProxy: string; initialProxyProtocol: ProxyProtocol;
 };
 
-function KeySetDialog({ keySet, antidebot, onClose, onSaved }: {
-  keySet: AdminKeySet | null; antidebot: AntidebotStatus; onClose(): void; onSaved(notice: SavedNotice | null): void;
+function KeySetDialog({ keySet, antidebot, onClose, onSaved, onCreated }: {
+  keySet: AdminKeySet | null;
+  antidebot: AntidebotStatus;
+  onClose(): void;
+  onSaved(notice: SavedNotice | null): void;
+  onCreated(id: string): void;
 }) {
   const refresh = useAdminRefresh();
   const [form, setForm] = useState<FormState>({
     name: keySet?.name ?? "", note: keySet?.note ?? "", enabled: keySet?.enabled ?? true,
-    mcpMaxUsers: keySet?.elevenlabsMcpMaxUsers === 1 ? 1 : 2,
+    mcpMaxUsers: keySet ? (keySet.elevenlabsMcpMaxUsers === null ? "unlimited" : keySet.elevenlabsMcpMaxUsers === 1 ? "1" : "2") : "2",
     initialProxy: "", initialProxyProtocol: "auto",
   });
   const [showErrors, setShowErrors] = useState(false);
@@ -250,7 +340,10 @@ function KeySetDialog({ keySet, antidebot, onClose, onSaved }: {
   const save = useMutation({
     mutationFn: async (): Promise<{ response: KeySetResponse; proxyWarning?: string }> => {
       const payload: UpdateKeySetBody = {
-        name: form.name.trim(), note: form.note, enabled: form.enabled, elevenlabsMcpMaxUsers: form.mcpMaxUsers,
+        name: form.name.trim(),
+        note: form.note,
+        enabled: form.enabled,
+        ...(form.mcpMaxUsers !== "unlimited" ? { elevenlabsMcpMaxUsers: form.mcpMaxUsers === "1" ? 1 : 2 } : {}),
       };
       if (keySet) return { response: await updateKeySet(keySet.id, payload) };
       const created = await createKeySet(payload as CreateKeySetBody);
@@ -265,6 +358,7 @@ function KeySetDialog({ keySet, antidebot, onClose, onSaved }: {
       return { response: created };
     },
     onSuccess: ({ response, proxyWarning }) => {
+      if (!keySet) onCreated(response.keySet.id);
       refresh();
       if (proxyWarning) onSaved({ kind: "mcp_proxy_warning", name: response.keySet.name, message: proxyWarning });
       else onSaved(null);
@@ -301,7 +395,8 @@ function KeySetDialog({ keySet, antidebot, onClose, onSaved }: {
             </Banner>
           )}
           <Select label="Лимит мест" hint="Сколько клиентов можно привязать к этому набору MCP (для пары запросы идут по очереди)"
-            value={String(form.mcpMaxUsers)} onChange={(e) => patch({ mcpMaxUsers: e.target.value === "1" ? 1 : 2 })}>
+            value={form.mcpMaxUsers} onChange={(e) => patch({ mcpMaxUsers: e.target.value === "1" ? "1" : e.target.value === "unlimited" ? "unlimited" : "2" })}>
+            {keySet?.elevenlabsMcpMaxUsers === null && <option value="unlimited">Без лимита</option>}
             <option value="2">2 места (по умолчанию)</option>
             <option value="1">1 место</option>
           </Select>

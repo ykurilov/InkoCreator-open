@@ -4,7 +4,7 @@ import { feedItems, feedKeys, type FeedCache } from "@/features/feed/cache";
 import { connectEvents } from "@/lib/events";
 import { isSendingItem, mergeSending, sendingState, startSending } from "@/features/feed/sending";
 import { fetchBootstrap, queryKeys } from "@/lib/bootstrap";
-import { refreshWallet } from "@/lib/wallet";
+import { creditHistoryKey, refreshWallet } from "@/lib/wallet";
 
 // Живые события: после закрытого потока перечитываем пропущенное, только когда новое соединение открылось;
 // кончился вход — уводим на вход, а не переподключаемся по кругу.
@@ -175,11 +175,21 @@ describe("живые события", () => {
     const disconnect = connectEvents(client);
     latest().emit("open");
     latest().emit("balance", { balance: 10 }, "9");
+    invalidate.mockClear();
     latest().emit("error");
     await vi.advanceTimersByTimeAsync(3000);
     expect(latest().url).toBe("/api/events?lastEventId=9");
     latest().emit("open");
     expect(invalidate).not.toHaveBeenCalled();
+    disconnect();
+  });
+
+  it("событие balance обновляет баланс и инвалидирует историю кредитов", () => {
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    const disconnect = connectEvents(client);
+    latest().emit("balance", { balance: 250, expiring: { amount: 100, expiresAt: "2026-12-31T00:00:00.000Z" } }, "12");
+    expect(client.getQueryData(queryKeys.balance)).toBe(250);
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: creditHistoryKey });
     disconnect();
   });
 

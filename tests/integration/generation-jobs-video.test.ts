@@ -2,13 +2,13 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { and, eq, inArray } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { creditOperations, generations, results, users } from "@server/db/schema";
+import { creditOperations, generations, providerTasks, results, users } from "@server/db/schema";
 import type { AppEvent } from "@server/events/types";
 import { acceptProviderEvents, failGeneration } from "@server/generation/accept";
 import { storeVideo, type StoredVideo } from "@server/files";
 import { createGenerationJobs } from "@server/generation/jobs";
 import { createFakeProvider } from "@server/providers/fake";
-import type { GenerationProvider, ProviderEvent } from "@server/providers/types";
+import { ProviderPollError, type GenerationProvider, type ProviderEvent } from "@server/providers/types";
 import type { FeedItem } from "@shared/api/feed";
 import { createTestApp, testConfig } from "../helpers/app";
 import { jsonRequest, launchBody, videoLaunchBody } from "../helpers/generations";
@@ -607,6 +607,77 @@ describe("перезапуск", () => {
     expect(t.fake.submitted.filter((task) => task.prompt === "иней")).toHaveLength(1);
     expect(await t.operations(late.id, "refund")).toHaveLength(1);
     expect(await t.operations(running.id, "refund")).toHaveLength(0);
+  });
+
+  it("Audit13 Task4: видео с сохранённым flow:<id>, ушедшее по сроку в submitting, опрашивается в суточном окне lateWatchUntil и принимает поздний результат", async () => {
+    const db = testDb.current.db;
+    const clock = createManualClock(new Date("2026-12-23T08:00:00Z"));
+    const timers = createManualTimers(clock);
+    const fake = createFakeProvider({ delayMs: 1000, now: () => clock.ms() });
+    let ready = false;
+    const polledLateIds: string[] = [];
+    const provider: GenerationProvider = {
+      ...fake,
+      taskIds: "theirs",
+      uncertainSubmit: "fail",
+      submit: async (_task, options) => {
+        await options?.onExternalId?.("flow:fl_late_vid_1");
+        throw new Error("502 after video flow started");
+      },
+      poll: async (taskIds, options) => {
+        if (!options?.verifyUnknown) polledLateIds.push(...taskIds);
+        if (ready && taskIds.includes("flow:fl_late_vid_1")) {
+          return [{ kind: "video", taskId: "flow:fl_late_vid_1", videoId: "vid_late_flow_1", url: tinyVideoUrl(), costUsd: null }];
+        }
+        throw new ProviderPollError("temporary outage", 5_000, false);
+      },
+      uploadMedia: (dataUri) => fake.uploadMedia(dataUri),
+    };
+    const config = testConfig({ videoGenerationTimeoutMs: TIMEOUT_MS, videoLateWatchMs: LATE_WATCH_MS, publicBaseUrl: PUBLIC });
+    const { app, deps } = createTestApp(db, { clock, config });
+    const session = await loginAs(db, { balance: START_BALANCE });
+    const jobs = createGenerationJobs({ ...deps, provider, timers });
+    stops.push(() => jobs.stop());
+
+    const body = videoLaunchBody({ prompt: "опоздавший ролик flow" });
+    const res = await app.request("/api/generations", jsonRequest(session.headers, body));
+    expect(res.status).toBe(201);
+    const id = (await res.json()).generation.id as string;
+
+    jobs.kick();
+    await jobs.idle();
+
+    // Задача осталась в submitting с сохранённым flow:fl_late_vid_1
+    const [taskBeforeTimeout] = await db.select().from(providerTasks).where(eq(providerTasks.generationId, id));
+    expect(taskBeforeTimeout).toMatchObject({ status: "submitting", externalId: "flow:fl_late_vid_1" });
+
+    // Истекает 45-минутный срок: генерация получает status=failed и lateWatchUntil=+24ч, task остаётся submitting
+    clock.advance(TIMEOUT_MS + 1_000);
+    timers.fireNext();
+    await jobs.idle();
+
+    const [genTimedOut] = await db.select().from(generations).where(eq(generations.id, id));
+    expect(genTimedOut).toMatchObject({ status: "failed", errorCode: "timeout" });
+    expect(genTimedOut!.lateWatchUntil).not.toBeNull();
+    const [taskAfterTimeout] = await db.select().from(providerTasks).where(eq(providerTasks.generationId, id));
+    expect(taskAfterTimeout).toMatchObject({ status: "submitting", externalId: "flow:fl_late_vid_1" });
+
+    // Связь восстановилась и ролик готов в пределах 24-часового окна
+    ready = true;
+    for (let i = 0; i < 10; i++) {
+      const [g] = await db.select().from(generations).where(eq(generations.id, id));
+      if (g?.status === "completed") break;
+      timers.fireNext();
+      await jobs.idle();
+    }
+
+    expect(polledLateIds).toContain("flow:fl_late_vid_1");
+    const [genDone] = await db.select().from(generations).where(eq(generations.id, id));
+    expect(genDone?.status).toBe("completed");
+    const [resDone] = await db.select().from(results).where(eq(results.generationId, id));
+    expect(resDone?.status).toBe("ready");
+    const [taskDone] = await db.select().from(providerTasks).where(eq(providerTasks.generationId, id));
+    expect(taskDone?.status).toBe("completed");
   });
 });
 

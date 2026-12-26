@@ -2,10 +2,11 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, ilike, inArray, or } from "drizzle-orm";
 import { z } from "zod";
+import { launchRequestSchema } from "@shared/api/generations";
 import { qualityResolutionIssue, validateParams } from "@shared/catalog";
 import { REFERENCE_LIMITS } from "@shared/limits";
 import { priceOf, studioCreditsOf } from "@shared/pricing";
-import { planVideo } from "@shared/video-plan";
+import { planVideo, type DroppedReason } from "@shared/video-plan";
 import { videoPriceVersion } from "@shared/video-pricing";
 import { createCharacterSheetForUser, findCharacterSheets } from "../character-sheets/index.ts";
 import { walletOf } from "../credits/index.ts";
@@ -16,7 +17,7 @@ import { feedPage } from "../feed/items.ts";
 import { listTab } from "../feed/tabs.ts";
 import { signFileUrl } from "../files/storage.ts";
 import { activeWorksCount, launchGeneration } from "../generation/index.ts";
-import { findByClientId } from "../generation/launch.ts";
+import { findByClientId, repeatedLaunch, requestHashOf } from "../generation/launch.ts";
 import { providerCatalog } from "../generation/provider-catalog.ts";
 import { generationDetails } from "../generation/routes.ts";
 import { isFinal } from "../generation/state.ts";
@@ -53,6 +54,7 @@ function waitGateOf(deps: AppDeps): WaitGate {
 export type ToolContext = {
   deps: AppDeps;
   userId: string;
+  accessUntil?: Date | null;
   requestUrl: string;
   requestHeaders?: OriginHeaders;
   signal?: AbortSignal;
@@ -78,11 +80,18 @@ export function absoluteFileUrl(
   requestUrl: string,
   key: string | null | undefined,
   headers?: OriginHeaders,
+  accessUntil?: Date | null,
 ): string | null {
   if (!key) return null;
-  const exp = Math.floor(deps.clock.now().getTime() / 1000) + SIGNED_URL_TTL_SECONDS;
+  const nowSec = Math.floor(deps.clock.now().getTime() / 1000);
+  const defaultExp = nowSec + SIGNED_URL_TTL_SECONDS;
+  const accessExp = accessUntil ? Math.floor(accessUntil.getTime() / 1000) : null;
+  const exp = accessExp !== null ? Math.min(defaultExp, accessExp) : defaultExp;
   return `${baseOriginUrl(deps, requestUrl, headers)}${signFileUrl(deps.config.files.urlSecret, key, exp)}`;
 }
+
+const fileUrlFor = (ctx: ToolContext, key: string | null | undefined): string | null =>
+  absoluteFileUrl(ctx.deps, ctx.requestUrl, key, ctx.requestHeaders, ctx.accessUntil);
 
 // ---------------------------------------------------------------------------
 // 1. get_balance
@@ -298,8 +307,8 @@ async function runUploadReference(ctx: ToolContext, rawArgs: unknown) {
     mime: row?.mime ?? null,
     bytes: outcome.reference.bytes,
     created: outcome.created,
-    url: absoluteFileUrl(ctx.deps, ctx.requestUrl, row?.fileKey, ctx.requestHeaders),
-    previewUrl: absoluteFileUrl(ctx.deps, ctx.requestUrl, row?.thumbKey, ctx.requestHeaders),
+    url: fileUrlFor(ctx, row?.fileKey),
+    previewUrl: fileUrlFor(ctx, row?.thumbKey),
   };
 }
 
@@ -357,8 +366,8 @@ async function runListReferences(ctx: ToolContext, rawArgs: unknown) {
         source: item.source,
         characterSheet: item.characterSheet,
         createdAt: item.createdAt,
-        url: absoluteFileUrl(ctx.deps, ctx.requestUrl, mainKey, ctx.requestHeaders),
-        previewUrl: absoluteFileUrl(ctx.deps, ctx.requestUrl, previewKey, ctx.requestHeaders),
+        url: fileUrlFor(ctx, mainKey),
+        previewUrl: fileUrlFor(ctx, previewKey),
       };
     }),
     nextCursor,
@@ -381,8 +390,94 @@ const generateImageSchema = z.object({
   maxPrice: z.number().int().nonnegative().optional(),
 });
 
+const IDEMPOTENCY_CONFLICT_MSG =
+  "Этот ключ повтора уже занят запуском с другими параметрами. Для нового запуска нужен новый ключ";
+
+const VIDEO_DROPPED_REASON_TEXT: Record<DroppedReason, string> = {
+  no_frames: "модель не поддерживает первый и последний кадры",
+  no_last_frame: "модель не поддерживает последний кадр",
+  last_without_first: "последний кадр нельзя передать без первого",
+  no_references: "модель не поддерживает референс-изображения",
+  frames_without_references: "модель не позволяет совмещать кадры (firstFrameId/lastFrameId) с референсами",
+  over_limit: "превышен лимит числа референсов для этой модели",
+  no_video_references: "модель не поддерживает видео-референсы",
+  no_audio_references: "модель не поддерживает аудио-референсы",
+  videos_too_long: "превышена суммарная длительность видео-референсов для этой модели",
+  videos_too_heavy: "превышен суммарный размер файлов для этой модели",
+  audios_too_long: "превышена суммарная длительность аудио-референсов для этой модели",
+  video_needs_image: "для видео-референса этой модели также нужен референс-изображение",
+  image_needs_video: "для референс-изображения этой модели также нужен видео-референс",
+};
+
+function formatLaunchToolOutput(outcome: Awaited<ReturnType<typeof launchGeneration>>) {
+  return {
+    generationId: outcome.response.generation.id,
+    status: outcome.response.generation.status,
+    count: outcome.response.results.length,
+    priceTotal: outcome.response.generation.priceTotal,
+    balance: outcome.response.balance,
+    resultIds: outcome.response.results.map((r) => r.id),
+    created: outcome.created,
+  };
+}
+
 async function runGenerateImage(ctx: ToolContext, rawArgs: unknown) {
   const args = generateImageSchema.parse(rawArgs ?? {});
+  if (args.clientId) {
+    const existing = await findByClientId(ctx.deps.db, ctx.userId, args.clientId);
+    if (existing) {
+      if (existing.kind !== "image" || existing.params.kind === "video") {
+        throw new HttpError(409, "idempotency_conflict", IDEMPOTENCY_CONFLICT_MSG);
+      }
+      const existingParams = existing.params;
+      const background =
+        args.transparent !== undefined
+          ? (args.transparent ? ("transparent" as const) : undefined)
+          : existingParams.background === "transparent"
+            ? ("transparent" as const)
+            : undefined;
+      if (
+        existing.modelId !== args.modelId ||
+        existing.count !== args.count ||
+        (args.quality !== undefined && existingParams.quality !== args.quality) ||
+        (args.resolution !== undefined && existingParams.resolution !== args.resolution) ||
+        (args.aspect !== undefined &&
+          existingParams.aspect !== args.aspect &&
+          !(args.modelId === "gpt-image-2.6-flare" && args.aspect === "auto" && existingParams.aspect === "1:1")) ||
+        (args.transparent !== undefined && (existingParams.background === "transparent") !== args.transparent) ||
+        (!existing.requestHash && existing.prompt !== args.prompt)
+      ) {
+        throw new HttpError(409, "idempotency_conflict", IDEMPOTENCY_CONFLICT_MSG);
+      }
+      const candidate = {
+        kind: "image" as const,
+        prompt: args.prompt,
+        modelId: args.modelId,
+        ...(args.quality !== undefined
+          ? { quality: args.quality }
+          : existingParams.quality !== undefined
+            ? { quality: existingParams.quality }
+            : {}),
+        ...(background ? { background } : {}),
+        resolution: args.resolution ?? existingParams.resolution,
+        aspect: args.aspect ?? existingParams.aspect,
+        count: args.count,
+        referenceIds: args.referenceIds,
+        clientId: args.clientId,
+        expectedPrice: existing.priceTotal,
+      };
+      const parsedCandidate = launchRequestSchema.safeParse(candidate);
+      if (!parsedCandidate.success) {
+        throw new HttpError(409, "idempotency_conflict", IDEMPOTENCY_CONFLICT_MSG);
+      }
+      const { clientId: _c, expectedPrice: _p, ...asked } = parsedCandidate.data;
+      const repeated = await repeatedLaunch(ctx.deps, ctx.userId, args.clientId, asked);
+      if (repeated) {
+        if (repeated.created || repeated.response.generation.status === "queued") ctx.onLaunched();
+        return formatLaunchToolOutput(repeated);
+      }
+    }
+  }
   const client = await launchAccessFor(ctx.deps, ctx.userId);
   const catalog = providerCatalog(client.access);
   const model = catalog.models.find((m) => m.id === args.modelId);
@@ -441,15 +536,7 @@ async function runGenerateImage(ctx: ToolContext, rawArgs: unknown) {
   });
   if (outcome.created || outcome.response.generation.status === "queued") ctx.onLaunched();
 
-  return {
-    generationId: outcome.response.generation.id,
-    status: outcome.response.generation.status,
-    count: outcome.response.results.length,
-    priceTotal: outcome.response.generation.priceTotal,
-    balance: outcome.response.balance,
-    resultIds: outcome.response.results.map((r) => r.id),
-    created: outcome.created,
-  };
+  return formatLaunchToolOutput(outcome);
 }
 
 // ---------------------------------------------------------------------------
@@ -474,6 +561,61 @@ const generateVideoSchema = z.object({
 
 async function runGenerateVideo(ctx: ToolContext, rawArgs: unknown) {
   const args = generateVideoSchema.parse(rawArgs ?? {});
+  const combinedRefIds = [...args.referenceIds, ...args.videoIds, ...args.audioIds];
+  if (args.clientId) {
+    const existing = await findByClientId(ctx.deps.db, ctx.userId, args.clientId);
+    if (existing) {
+      if (existing.kind !== "video" || existing.params.kind !== "video") {
+        throw new HttpError(409, "idempotency_conflict", IDEMPOTENCY_CONFLICT_MSG);
+      }
+      const existingParams = existing.params;
+      const skipAspectCheck = Boolean(existing.requestHash && args.firstFrameId);
+      const skipDurationCheck = Boolean(existing.requestHash && args.videoIds.length > 0);
+      if (
+        existing.modelId !== args.modelId ||
+        existing.count !== args.count ||
+        (args.resolution !== undefined && existingParams.resolution !== args.resolution) ||
+        (args.duration !== undefined && !skipDurationCheck && existingParams.duration !== args.duration) ||
+        (args.aspect !== undefined && !skipAspectCheck && existingParams.aspect !== args.aspect) ||
+        (!existing.requestHash && existing.prompt !== args.prompt)
+      ) {
+        throw new HttpError(409, "idempotency_conflict", IDEMPOTENCY_CONFLICT_MSG);
+      }
+      const candidate = {
+        kind: "video" as const,
+        prompt: args.prompt,
+        modelId: args.modelId,
+        resolution: args.resolution ?? existingParams.resolution,
+        duration: args.duration ?? existingParams.duration,
+        aspect: args.aspect ?? existingParams.aspect,
+        ...(args.sound !== undefined ? { sound: args.sound } : {}),
+        count: args.count,
+        ...(args.firstFrameId ? { firstFrameId: args.firstFrameId } : {}),
+        ...(args.lastFrameId ? { lastFrameId: args.lastFrameId } : {}),
+        referenceIds: combinedRefIds,
+        clientId: args.clientId,
+        expectedPrice: existing.priceTotal,
+      };
+      const parsedCandidate = launchRequestSchema.safeParse(candidate);
+      if (!parsedCandidate.success) {
+        throw new HttpError(409, "idempotency_conflict", IDEMPOTENCY_CONFLICT_MSG);
+      }
+      const { clientId: _c, expectedPrice: _p, ...askedBase } = parsedCandidate.data;
+      let asked = askedBase;
+      if (args.sound === undefined && existing.requestHash && requestHashOf(askedBase) !== existing.requestHash) {
+        const inferredSound = existingParams.sound === "off" ? false : true;
+        const withSound = { ...askedBase, sound: inferredSound };
+        if (requestHashOf(withSound) === existing.requestHash) {
+          asked = withSound;
+        }
+      }
+      const repeated = await repeatedLaunch(ctx.deps, ctx.userId, args.clientId, asked);
+      if (repeated) {
+        if (repeated.created || repeated.response.generation.status === "queued") ctx.onLaunched();
+        return formatLaunchToolOutput(repeated);
+      }
+    }
+  }
   const client = await launchAccessFor(ctx.deps, ctx.userId);
   const catalog = providerCatalog(client.access);
   const model = catalog.video.find((m) => m.id === args.modelId);
@@ -481,7 +623,6 @@ async function runGenerateVideo(ctx: ToolContext, rawArgs: unknown) {
     throw invalid([{ path: "modelId", message: `Видеомодель «${args.modelId}» не найдена. Вызовите list_models(kind: "video")` }]);
   }
 
-  const combinedRefIds = [...args.referenceIds, ...args.videoIds, ...args.audioIds];
   if (combinedRefIds.length > MAX_VIDEO_COMBINED_REFERENCES) {
     throw invalid([
       {
@@ -517,6 +658,28 @@ async function runGenerateVideo(ctx: ToolContext, rawArgs: unknown) {
     throw invalid([{ path: "modelId", message: error instanceof Error ? error.message : "Эта комбинация параметров не поддерживается моделью" }]);
   }
 
+  if (plan.dropped.length > 0) {
+    const issues = plan.dropped.map((item) => {
+      const path =
+        item.what === "first"
+          ? "firstFrameId"
+          : item.what === "last"
+            ? "lastFrameId"
+            : args.videoIds.includes(item.id)
+              ? "videoIds"
+              : args.audioIds.includes(item.id)
+                ? "audioIds"
+                : "referenceIds";
+      return { path, message: `${path} (${item.id}): ${VIDEO_DROPPED_REASON_TEXT[item.reason]}` };
+    });
+    throw new HttpError(
+      422,
+      "invalid",
+      `Модель «${model.id}» не поддерживает часть переданных файлов — генерация не запущена: ${issues.map((i) => i.message).join("; ")}`,
+      { issues, dropped: plan.dropped },
+    );
+  }
+
   const hasExisting = args.clientId ? Boolean(await findByClientId(ctx.deps.db, ctx.userId, args.clientId)) : false;
   if (!hasExisting && args.maxPrice !== undefined && plan.price.total > args.maxPrice) {
     throw new HttpError(
@@ -544,15 +707,7 @@ async function runGenerateVideo(ctx: ToolContext, rawArgs: unknown) {
   });
   if (outcome.created || outcome.response.generation.status === "queued") ctx.onLaunched();
 
-  return {
-    generationId: outcome.response.generation.id,
-    status: outcome.response.generation.status,
-    count: outcome.response.results.length,
-    priceTotal: outcome.response.generation.priceTotal,
-    balance: outcome.response.balance,
-    resultIds: outcome.response.results.map((r) => r.id),
-    created: outcome.created,
-  };
+  return formatLaunchToolOutput(outcome);
 }
 
 // ---------------------------------------------------------------------------
@@ -694,8 +849,8 @@ function formatGenerationPayload(
         favorite: r.isFavorite,
         failure: r.failure,
         createdAt: r.createdAt,
-        downloadUrl: ready && k && !k.fileExpiredAt ? absoluteFileUrl(ctx.deps, ctx.requestUrl, k.originalKey, ctx.requestHeaders) : null,
-        previewUrl: ready && k ? absoluteFileUrl(ctx.deps, ctx.requestUrl, k.previewKey, ctx.requestHeaders) : null,
+        downloadUrl: ready && k && !k.fileExpiredAt ? fileUrlFor(ctx, k.originalKey) : null,
+        previewUrl: ready && k ? fileUrlFor(ctx, k.previewKey) : null,
       };
     }),
   };
@@ -779,8 +934,8 @@ async function runListWorks(ctx: ToolContext, rawArgs: unknown) {
         height: item.height,
         favorite: item.isFavorite,
         createdAt: item.createdAt,
-        downloadUrl: ready && k && !k.fileExpiredAt ? absoluteFileUrl(ctx.deps, ctx.requestUrl, k.originalKey, ctx.requestHeaders) : null,
-        previewUrl: ready && k ? absoluteFileUrl(ctx.deps, ctx.requestUrl, k.previewKey, ctx.requestHeaders) : null,
+        downloadUrl: ready && k && !k.fileExpiredAt ? fileUrlFor(ctx, k.originalKey) : null,
+        previewUrl: ready && k ? fileUrlFor(ctx, k.previewKey) : null,
       };
     }),
     nextCursor: page.nextCursor,
@@ -827,8 +982,8 @@ async function runListCharacterSheets(ctx: ToolContext, rawArgs: unknown) {
         height: s.height,
         photos: s.photos,
         createdAt: s.createdAt,
-        url: absoluteFileUrl(ctx.deps, ctx.requestUrl, mainKey, ctx.requestHeaders),
-        previewUrl: absoluteFileUrl(ctx.deps, ctx.requestUrl, previewKey, ctx.requestHeaders),
+        url: fileUrlFor(ctx, mainKey),
+        previewUrl: fileUrlFor(ctx, previewKey),
       };
     }),
   };
@@ -865,7 +1020,7 @@ async function runBuildCharacterSheet(ctx: ToolContext, rawArgs: unknown) {
     name: args.name,
     bodyFaceFound: outcome.response.bodyFaceFound,
     created: outcome.created,
-    url: absoluteFileUrl(ctx.deps, ctx.requestUrl, k ? (k.fileKey ?? k.originalKey) : null, ctx.requestHeaders),
+    url: fileUrlFor(ctx, k ? (k.fileKey ?? k.originalKey) : null),
   };
 }
 
@@ -942,7 +1097,8 @@ const TOOLS: ToolEntry[] = [
   {
     definition: {
       name: "generate_image",
-      description: "Запустить генерацию изображения выбранной моделью со списанием кредитов. Поддерживает референсы, прозрачный фон, maxPrice и идемпотентный clientId.",
+      description:
+        "Запустить генерацию изображения выбранной моделью со списанием кредитов. Поддерживает референсы, прозрачный фон, maxPrice и clientId. Для безопасных повторов без повторного списания обязательно передавайте один и тот же UUID в clientId.",
       inputSchema: {
         type: "object",
         required: ["prompt", "modelId"],
@@ -955,19 +1111,24 @@ const TOOLS: ToolEntry[] = [
           count: { type: "integer", minimum: 1, maximum: 4, default: 1 },
           transparent: { type: "boolean" },
           referenceIds: { type: "array", items: { type: "string", format: "uuid" } },
-          clientId: { type: "string", format: "uuid" },
+          clientId: {
+            type: "string",
+            format: "uuid",
+            description: "Для безопасных повторов без повторного списания обязательно передавайте один и тот же UUID в clientId",
+          },
           maxPrice: { type: "integer", minimum: 0 },
         },
         additionalProperties: false,
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
     handler: runGenerateImage,
   },
   {
     definition: {
       name: "generate_video",
-      description: "Запустить генерацию видео выбранной моделью. Поддерживает первый/последний кадр, референсы, звук, maxPrice и clientId.",
+      description:
+        "Запустить генерацию видео выбранной моделью со списанием кредитов. Поддерживает первый/последний кадр, референсы, звук, maxPrice и clientId. Для безопасных повторов без повторного списания обязательно передавайте один и тот же UUID в clientId.",
       inputSchema: {
         type: "object",
         required: ["modelId"],
@@ -984,12 +1145,16 @@ const TOOLS: ToolEntry[] = [
           referenceIds: { type: "array", items: { type: "string", format: "uuid" } },
           videoIds: { type: "array", items: { type: "string", format: "uuid" } },
           audioIds: { type: "array", items: { type: "string", format: "uuid" } },
-          clientId: { type: "string", format: "uuid" },
+          clientId: {
+            type: "string",
+            format: "uuid",
+            description: "Для безопасных повторов без повторного списания обязательно передавайте один и тот же UUID в clientId",
+          },
           maxPrice: { type: "integer", minimum: 0 },
         },
         additionalProperties: false,
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
     handler: runGenerateVideo,
   },
@@ -1046,7 +1211,8 @@ const TOOLS: ToolEntry[] = [
   {
     definition: {
       name: "build_character_sheet",
-      description: "Собрать карту персонажа (референс-лист) из 1–4 фото лица и одного фото в рост. Бесплатно, без списания кредитов.",
+      description:
+        "Собрать карту персонажа (референс-лист) из 1–4 фото лица и одного фото в рост. Бесплатно, без списания кредитов. Для безопасного повтора без создания дубликата передавайте один и тот же UUID в clientId.",
       inputSchema: {
         type: "object",
         required: ["name", "faceReferenceIds", "bodyReferenceId"],
@@ -1054,11 +1220,15 @@ const TOOLS: ToolEntry[] = [
           name: { type: "string", minLength: 1, maxLength: 60 },
           faceReferenceIds: { type: "array", items: { type: "string", format: "uuid" }, minItems: 1, maxItems: 4 },
           bodyReferenceId: { type: "string", format: "uuid" },
-          clientId: { type: "string", format: "uuid" },
+          clientId: {
+            type: "string",
+            format: "uuid",
+            description: "Для безопасного повтора без создания дубликата передавайте один и тот же UUID в clientId",
+          },
         },
         additionalProperties: false,
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
     handler: runBuildCharacterSheet,
   },

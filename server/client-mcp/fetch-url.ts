@@ -1,6 +1,7 @@
 // Безопасная загрузка файла референса по HTTPS URL с защитой от SSRF, DNS rebinding, редиректов и переполнения памяти.
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP, type LookupFunction } from "node:net";
+import { AUDIO_REFERENCE_LIMITS, REFERENCE_LIMITS, VIDEO_REFERENCE_LIMITS } from "@shared/limits";
 import { isPrivateIp } from "../antidebot/proxy-format.ts";
 import { HttpError } from "../http/errors.ts";
 
@@ -28,8 +29,9 @@ async function loadUndici(): Promise<typeof import("undici")> {
 }
 
 const MB = 1024 * 1024;
-const DEFAULT_IMAGE_MAX_BYTES = 20 * MB;
-const DEFAULT_VIDEO_MAX_BYTES = 50 * MB;
+const DEFAULT_IMAGE_MAX_BYTES = REFERENCE_LIMITS.maxReferenceBytes;
+const DEFAULT_VIDEO_MAX_BYTES = VIDEO_REFERENCE_LIMITS.maxBytes;
+const DEFAULT_AUDIO_MAX_BYTES = AUDIO_REFERENCE_LIMITS.maxBytes;
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_REDIRECTS = 3;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -66,6 +68,7 @@ const EXT_BY_MIME: Record<string, string> = {
   "image/jpeg": "jpg",
   "image/png": "png",
   "image/webp": "webp",
+  "image/gif": "gif",
   "image/avif": "avif",
   "video/mp4": "mp4",
   "video/quicktime": "mov",
@@ -76,7 +79,102 @@ const EXT_BY_MIME: Record<string, string> = {
   "audio/mp4": "m4a",
   "audio/aac": "aac",
   "audio/ogg": "ogg",
+  "audio/flac": "flac",
 };
+
+const MP4_VIDEO_BRANDS = new Set([
+  "isom",
+  "iso2",
+  "iso3",
+  "iso4",
+  "iso5",
+  "iso6",
+  "mp41",
+  "mp42",
+  "mp71",
+  "avc1",
+  "av01",
+  "hvc1",
+  "hev1",
+  "mp4v",
+  "M4V ",
+  "3gp4",
+  "3gp5",
+  "3gp6",
+  "3g2a",
+  "3g2b",
+  "f4v ",
+  "dash",
+  "msnv",
+]);
+
+const HEIF_IMAGE_BRANDS = new Set(["heic", "heix", "hevc", "hevx", "mif1", "msf1"]);
+
+export function detectMimeFromBuffer(buf: Uint8Array): string | null {
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (
+    buf.length >= 6 &&
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) &&
+    buf[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+  if (buf.length >= 12 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46) {
+    const tag = String.fromCharCode(buf[8]!, buf[9]!, buf[10]!, buf[11]!);
+    if (tag === "WEBP") return "image/webp";
+    if (tag === "WAVE") return "audio/wav";
+  }
+  if (buf.length >= 12 && buf[4] === 0x66 && buf[5] === 0x74 && buf[6] === 0x79 && buf[7] === 0x70) {
+    const brand = String.fromCharCode(buf[8]!, buf[9]!, buf[10]!, buf[11]!);
+    if (brand === "qt  ") return "video/quicktime";
+    if (brand === "avif" || brand === "avis") return "image/avif";
+    if (brand === "M4A " || brand === "m4a " || brand === "M4B ") return "audio/mp4";
+
+    const boxSize = ((buf[0]! << 24) | (buf[1]! << 16) | (buf[2]! << 8) | buf[3]!) >>> 0;
+    const ftypEnd = Math.min(buf.length, boxSize >= 12 ? boxSize : buf.length, 64);
+    const compatible: string[] = [];
+    for (let offset = 16; offset + 4 <= ftypEnd; offset += 4) {
+      compatible.push(String.fromCharCode(buf[offset]!, buf[offset + 1]!, buf[offset + 2]!, buf[offset + 3]!));
+    }
+
+    if (HEIF_IMAGE_BRANDS.has(brand)) {
+      return compatible.some((b) => b === "avif" || b === "avis") ? "image/avif" : null;
+    }
+    if (MP4_VIDEO_BRANDS.has(brand)) return "video/mp4";
+
+    if (compatible.some((b) => b === "avif" || b === "avis")) return "image/avif";
+    if (compatible.some((b) => b === "qt  ")) return "video/quicktime";
+    if (compatible.some((b) => b === "M4A " || b === "m4a " || b === "M4B ")) return "audio/mp4";
+    if (compatible.some((b) => HEIF_IMAGE_BRANDS.has(b))) return null;
+    if (compatible.some((b) => MP4_VIDEO_BRANDS.has(b))) return "video/mp4";
+    return null;
+  }
+  if (buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return "video/webm";
+  if (buf.length >= 4 && buf[0] === 0x4f && buf[1] === 0x67 && buf[2] === 0x67 && buf[3] === 0x53) return "audio/ogg";
+  if (buf.length >= 4 && buf[0] === 0x66 && buf[1] === 0x4c && buf[2] === 0x61 && buf[3] === 0x43) return "audio/flac";
+  if (buf.length >= 3 && buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) return "audio/mpeg";
+  if (buf.length >= 2 && buf[0] === 0xff && (buf[1]! & 0xe0) === 0xe0 && (buf[1]! & 0x06) !== 0x00 && (buf[1]! & 0x18) !== 0x08) {
+    return "audio/mpeg";
+  }
+  return null;
+}
 
 function parseAndValidateHttpsUrl(rawUrl: string): URL {
   let parsed: URL;
@@ -206,12 +304,16 @@ function parseMimeBase(raw: string | null | undefined): string {
   return raw.split(";")[0]!.trim().toLowerCase();
 }
 
+function isUnspecifiedServerMime(mime: string): boolean {
+  return mime === "" || mime === "application/octet-stream";
+}
+
 function isAllowedServerContentType(mime: string): boolean {
   return (
+    isUnspecifiedServerMime(mime) ||
     mime.startsWith("image/") ||
     mime.startsWith("video/") ||
-    mime.startsWith("audio/") ||
-    mime === "application/octet-stream"
+    mime.startsWith("audio/")
   );
 }
 
@@ -236,9 +338,17 @@ function deriveFilename(url: URL, explicitName: string | undefined, mime: string
   return ext ? `reference.${ext}` : "reference";
 }
 
+function maxBytesForMime(mime: string, override?: number): number {
+  if (override !== undefined) return override;
+  if (mime.startsWith("video/")) return DEFAULT_VIDEO_MAX_BYTES;
+  if (mime.startsWith("audio/")) return DEFAULT_AUDIO_MAX_BYTES;
+  return DEFAULT_IMAGE_MAX_BYTES;
+}
+
 function maxBytesForServerMime(serverMime: string, override?: number): number {
   if (override !== undefined) return override;
-  return serverMime.startsWith("video/") ? DEFAULT_VIDEO_MAX_BYTES : DEFAULT_IMAGE_MAX_BYTES;
+  if (isUnspecifiedServerMime(serverMime)) return DEFAULT_VIDEO_MAX_BYTES;
+  return maxBytesForMime(serverMime);
 }
 
 async function readBodyWithLimit(response: ResponseLike, limit: number): Promise<Buffer> {
@@ -357,8 +467,6 @@ export async function fetchReferenceFromUrl(rawUrl: string, options: FetchRefere
         throw new HttpError(422, "invalid", "Ссылка должна вести на изображение, видео или аудио");
       }
 
-      const mime = cleanMime(serverMime) || cleanMime(options.mimeType);
-      const filename = deriveFilename(current, options.filename, mime);
       const limit = maxBytesForServerMime(serverMime, options.maxBytes);
 
       let buffer: Buffer;
@@ -370,6 +478,16 @@ export async function fetchReferenceFromUrl(rawUrl: string, options: FetchRefere
       if (buffer.byteLength === 0) {
         throw new HttpError(422, "invalid", "Файл по ссылке пустой");
       }
+      const explicitMime = cleanMime(options.mimeType);
+      const detectedMime = isUnspecifiedServerMime(serverMime) ? detectMimeFromBuffer(buffer) : null;
+      const mime = cleanMime(serverMime) || explicitMime || detectedMime || "";
+      if (options.maxBytes === undefined && isUnspecifiedServerMime(serverMime)) {
+        const realLimit = Math.min(maxBytesForMime(mime), detectedMime ? maxBytesForMime(detectedMime) : Infinity);
+        if (buffer.byteLength > realLimit) {
+          throw new HttpError(413, "too_large", `Файл по ссылке больше ${Math.round(realLimit / MB)} МБ`);
+        }
+      }
+      const filename = deriveFilename(current, options.filename, mime);
       return new File([new Uint8Array(buffer)], filename, { type: mime });
     }
 

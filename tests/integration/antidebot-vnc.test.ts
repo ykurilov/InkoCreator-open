@@ -181,9 +181,11 @@ describe("Админский VNC-прокси Antidebot (HTTP + WebSocket)", () 
     expect(embedRes.status).toBe(200);
     expect(embedRes.headers.get("content-type")).toContain("text/html");
     const csp = embedRes.headers.get("content-security-policy") ?? "";
+    const host = new URL(baseUrl).host;
     expect(csp).toContain("default-src 'none'");
     expect(csp).toContain("frame-ancestors 'self'");
-    expect(csp).toContain("connect-src ws: wss:");
+    expect(csp).toContain(`connect-src ws://${host} wss://${host}`);
+    expect(csp).not.toMatch(/connect-src[^;]*\bws:\s/);
     expect(csp).not.toMatch(/connect-src[^;]*'self'/);
     const embedBody = await embedRes.text();
     expect(embedBody).toContain('import RFB from "./core/rfb.js"');
@@ -364,8 +366,21 @@ describe("Админский VNC-прокси Antidebot (HTTP + WebSocket)", () 
     });
     expect(spoofed.unexpectedStatus).toBe(403);
 
-    // При trustProxy: true x-forwarded-host учитывается
+    // При trustProxy: true x-forwarded-host учитывается и в WS origin, и в connect-src CSP (а кривой заголовок игнорируется)
     const trusted = await startRealAppServer({ vncUrl: fakeVnc.baseUrl, trustProxy: true });
+    const embedViaProxy = await fetch(`${trusted.baseUrl}/api/admin/antidebot/vnc/embed.html`, {
+      headers: { ...admin.headers, "x-forwarded-host": "studio.example.com" },
+    });
+    expect(embedViaProxy.status).toBe(200);
+    expect(embedViaProxy.headers.get("content-security-policy")).toContain("ws://studio.example.com wss://studio.example.com");
+
+    const embedBadHeader = await fetch(`${trusted.baseUrl}/api/admin/antidebot/vnc/embed.html`, {
+      headers: { ...admin.headers, "x-forwarded-host": "evil.com; script-src 'unsafe-eval'" },
+    });
+    expect(embedBadHeader.status).toBe(200);
+    expect(embedBadHeader.headers.get("content-security-policy")).not.toContain("evil.com");
+    expect(embedBadHeader.headers.get("content-security-policy")).not.toContain("unsafe-eval");
+
     const okViaProxy = await connectWs(`${trusted.wsBaseUrl}/api/admin/antidebot/vnc/websockify`, {
       ...admin.headers,
       origin: "https://studio.example.com",

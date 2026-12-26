@@ -287,6 +287,81 @@ describe("grant", () => {
     expect(await operations(db, user.id)).toHaveLength(1);
   });
 
+  it("повтор с тем же clientId, но другим reason или expiresAt — 409 conflict", async () => {
+    const { db, deps } = setup();
+    const admin = (await loginAs(db, { role: "admin" })).user;
+    const user = await createUser(db, 0);
+    const expiresA = new Date(Date.now() + 3 * 86_400_000);
+    const expiresB = new Date(Date.now() + 5 * 86_400_000);
+
+    const clientId1 = newId();
+    const first = await credits.grant(deps, { userId: user.id, amount: 100, actorId: admin.id, reason: "бонус", expiresAt: expiresA, clientId: clientId1 });
+    // Точный повтор проходит как repeated.
+    const same = await credits.grant(deps, { userId: user.id, amount: 100, actorId: admin.id, reason: "бонус", expiresAt: expiresA, clientId: clientId1 });
+    expect(same.repeated).toBe(true);
+    expect(same.operation.id).toBe(first.operation.id);
+
+    // Другой reason → 409.
+    await expect(
+      credits.grant(deps, { userId: user.id, amount: 100, actorId: admin.id, reason: "другое", expiresAt: expiresA, clientId: clientId1 }),
+    ).rejects.toMatchObject({ status: 409, code: "conflict" });
+    await expect(
+      credits.grant(deps, { userId: user.id, amount: 100, actorId: admin.id, reason: null, expiresAt: expiresA, clientId: clientId1 }),
+    ).rejects.toMatchObject({ status: 409, code: "conflict" });
+
+    // Другой expiresAt или снятие срока → 409.
+    await expect(
+      credits.grant(deps, { userId: user.id, amount: 100, actorId: admin.id, reason: "бонус", expiresAt: expiresB, clientId: clientId1 }),
+    ).rejects.toMatchObject({ status: 409, code: "conflict" });
+    await expect(
+      credits.grant(deps, { userId: user.id, amount: 100, actorId: admin.id, reason: "бонус", expiresAt: null, clientId: clientId1 }),
+    ).rejects.toMatchObject({ status: 409, code: "conflict" });
+
+    // Бессрочное начисление vs повтор со сроком → 409.
+    const clientId2 = newId();
+    await credits.grant(deps, { userId: user.id, amount: 50, actorId: admin.id, reason: null, clientId: clientId2 });
+    await expect(
+      credits.grant(deps, { userId: user.id, amount: 50, actorId: admin.id, reason: null, expiresAt: expiresA, clientId: clientId2 }),
+    ).rejects.toMatchObject({ status: 409, code: "conflict" });
+  });
+
+  it("Audit13 Task8: debit повтор с тем же clientId сверяет reason — другой reason даёт 409 conflict", async () => {
+    const { db, deps } = setup();
+    const admin = (await loginAs(db, { role: "admin" })).user;
+    const user = await createUser(db, 500);
+    const clientId = newId();
+
+    const first = await credits.debit(deps, {
+      userId: user.id,
+      amount: 100,
+      actorId: admin.id,
+      reason: "корректировка",
+      clientId,
+    });
+    expect(first.balance).toBe(400);
+
+    // Точный повтор с тем же reason проходит как repeated
+    const same = await credits.debit(deps, {
+      userId: user.id,
+      amount: 100,
+      actorId: admin.id,
+      reason: "корректировка",
+      clientId,
+    });
+    expect(same.repeated).toBe(true);
+    expect(same.operation.id).toBe(first.operation.id);
+    expect(await balance(db, user.id)).toBe(400);
+
+    // Повтор с другим reason или null → 409 conflict
+    await expect(
+      credits.debit(deps, { userId: user.id, amount: 100, actorId: admin.id, reason: "другая причина", clientId }),
+    ).rejects.toMatchObject({ status: 409, code: "conflict" });
+    await expect(
+      credits.debit(deps, { userId: user.id, amount: 100, actorId: admin.id, reason: null, clientId }),
+    ).rejects.toMatchObject({ status: 409, code: "conflict" });
+    expect(await balance(db, user.id)).toBe(400);
+  });
+
   it("неизвестный пользователь — ошибка, ничего не записано", async () => {
     const { db, deps } = setup();
     const admin = (await loginAs(db, { role: "admin" })).user;

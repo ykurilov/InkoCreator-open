@@ -51,7 +51,15 @@ export function promptIssueOf(state: PromptState, catalog: StudioCatalog): strin
 
 export const UNPRICED_SETTING = "Нет цены для такого сочетания";
 export const LAUNCH_REPEATED_NOTICE = "Этот запуск уже дошёл до сервера в прошлый раз — работа в ленте, кредиты списаны один раз. Нужна ещё одна такая же — запустите снова";
+export const LAUNCH_REPEATED_FAILED_NOTICE = "Этот запуск уже дошёл до сервера в прошлый раз, но завершился ошибкой — кредиты вернулись. Можно запустить снова";
+export const LAUNCH_REPEATED_PARTIAL_NOTICE = "Этот запуск уже дошёл до сервера в прошлый раз — работа в ленте, кредиты списаны один раз, а за невышедшие варианты вернулись. Нужна ещё одна такая же — запустите снова";
 export const LAUNCH_RETRY_MS = 60_000;
+
+export function repeatedLaunchNotice(results: ReadonlyArray<{ status: string }>): string {
+  if (results.length > 0 && results.every((r) => r.status === "failed")) return LAUNCH_REPEATED_FAILED_NOTICE;
+  if (results.some((r) => r.status === "failed")) return LAUNCH_REPEATED_PARTIAL_NOTICE;
+  return LAUNCH_REPEATED_NOTICE;
+}
 
 const referencesPriced = (modelId: string, count: number, catalog: PublicCatalog) => {
   const model = catalog.models.find((m) => m.id === modelId);
@@ -347,7 +355,7 @@ async function sendOnce(
     sending?.settle(response.results);
     forgetLost(storageKey, asked, clientId);
     if (joined) return { ok: true, joined: true };
-    return shared.reused && status === 200 ? { ok: true, notice: LAUNCH_REPEATED_NOTICE } : { ok: true };
+    return shared.reused && status === 200 ? { ok: true, notice: repeatedLaunchNotice(response.results) } : { ok: true };
   } catch (error) {
     sending?.settle(null);
     if (isApiError(error, "insufficient_credits")) {

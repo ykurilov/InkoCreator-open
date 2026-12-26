@@ -141,7 +141,7 @@ describe("вырезание секретов", () => {
     ["password: hunter2", "hunter2"],
     ["cookie=sid=s%3Aabcdef; other=1", "s%3Aabcdef"],
     ["secret=xyz789", "xyz789"],
-    ["пишет admin@example.com снова", "admin@example.com"],
+    ["пишет ivan.petrov+test@mail.ru снова", "ivan.petrov+test@mail.ru"],
     ["https://user:pa55word@proxy.example.com:8080", "pa55word"],
     ["ключ 3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c", "3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c"],
     ["Cookie: sid=a1; refresh=b2token", "b2token"],

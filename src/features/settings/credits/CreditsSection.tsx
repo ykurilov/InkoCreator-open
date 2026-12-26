@@ -3,12 +3,12 @@ import { Button, Skeleton } from "@ykurilov/ds-react";
 import type { CreditHistoryPageDto } from "@shared/api/credits";
 import { Credits, expiringNote, formatCredits, useCreditScale } from "@/app/BalanceChip";
 import { api } from "@/lib/api";
-import { useExpiringCredits, useSpendable } from "@/lib/wallet";
+import { creditHistoryKey, useExpiringCredits, useSpendable } from "@/lib/wallet";
 import "./credits.css";
 
 const PAGE_SIZE = 20;
 const dateFormat = new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "long", hour: "2-digit", minute: "2-digit" });
-export const creditHistoryKey = ["credit-history"] as const;
+export { creditHistoryKey };
 
 export function CreditsSection() {
   const balance = useSpendable();

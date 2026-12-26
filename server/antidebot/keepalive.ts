@@ -162,7 +162,6 @@ async function recoverStalePendingMcp(
       eq(keySets.elevenlabsMode, "mcp"),
       eq(keySets.enabled, true),
       isNull(keySets.archivedAt),
-      isNotNull(keySets.elevenlabsMcpToken),
       isNotNull(keySets.elevenlabsMcpProfileId),
       eq(keySets.elevenlabsMcpLastStatus, "pending"),
     ));
@@ -174,33 +173,72 @@ async function recoverStalePendingMcp(
   for (const row of pendingRows) {
     if (options.isStopped()) break;
     const profileId = row.elevenlabsMcpProfileId;
-    const storedToken = row.elevenlabsMcpToken;
-    if (!profileId || !storedToken || !row.elevenlabsMcpUrl) continue;
-
-    const tokenState = readableKey(cipher, row, "elevenlabsMcpToken");
-    if (tokenState.unreadable || !tokenState.value) continue;
+    if (!profileId) continue;
 
     const now = deps.clock.now();
     const pendingSince = row.elevenlabsMcpCheckedAt ?? row.updatedAt;
-    if (now.getTime() - pendingSince.getTime() < options.pendingStaleMs) continue;
+    const elapsedMs = now.getTime() - pendingSince.getTime();
+    if (elapsedMs < options.pendingStaleMs) continue;
 
-    const baseUrl = extractAntidebotBaseUrl(row.elevenlabsMcpUrl) ?? deps.config.antidebot?.baseUrl;
-    if (!baseUrl) continue;
+    const snapshotWhere = row.elevenlabsMcpCheckedAt
+      ? eq(keySets.elevenlabsMcpCheckedAt, row.elevenlabsMcpCheckedAt)
+      : and(isNull(keySets.elevenlabsMcpCheckedAt), eq(keySets.updatedAt, row.updatedAt));
 
-    const gatewayToken = tokenState.value;
-    const client = createAntidebotClient({ baseUrl, fetch: options.fetch, signal: options.signal });
-    try {
-      const statusRes = await client.mcpStatus(profileId, gatewayToken);
-      if (options.isStopped()) break;
-      if (statusRes.status === "pending") continue;
+    const storedToken = row.elevenlabsMcpToken;
+    if (!storedToken) {
+      const cfg = deps.config.antidebot;
+      let nextStatus: string | null = null;
+      let nextError: string | null = null;
+      let nextProxyExitIp: string | null = row.elevenlabsMcpProxyExitIp;
 
-      const nextError = sanitizeSecretText(statusRes.last_error, [gatewayToken]);
+      if (!cfg) {
+        nextStatus = "disconnected";
+        nextError = "подключение MCP не завершено";
+      } else {
+        const client = createAntidebotClient({ baseUrl: cfg.baseUrl, apiToken: cfg.apiToken, fetch: options.fetch, signal: options.signal });
+        try {
+          const statusRes = await client.mcpStatus(profileId);
+          if (options.isStopped()) break;
+          if (statusRes.status === "pending") {
+            const expMs = parseExpiresAtMs(statusRes.pending_expires_at);
+            if (expMs !== null ? expMs > now.getTime() : elapsedMs < options.pendingStaleMs * 2) continue;
+            nextStatus = "disconnected";
+            nextError = "время ожидания подтверждения MCP истекло";
+          } else if (statusRes.status === "connected") {
+            nextStatus = "error";
+            nextError = "Подтверждение в браузере готово — завершите подключение MCP";
+            nextProxyExitIp = statusRes.proxy_exit_ip ?? row.elevenlabsMcpProxyExitIp;
+          } else {
+            nextStatus = statusRes.status;
+            nextError = sanitizeSecretText(statusRes.last_error, [cfg.apiToken]);
+            nextProxyExitIp = statusRes.proxy_exit_ip ?? row.elevenlabsMcpProxyExitIp;
+          }
+        } catch (error) {
+          if (options.isStopped()) break;
+          const safe = sanitizeSecretText(error instanceof Error ? error.message : String(error), [cfg.apiToken]) ?? "ошибка проверки MCP";
+          logWarning("antidebot.mcp_stale_pending_check_failed", `MCP-набор «${row.name}»: ${safe}`, {
+            module: "antidebot/keepalive",
+            details: { keySetId: row.id },
+          });
+          if (error instanceof AntidebotError && error.status === 404) {
+            nextStatus = "disconnected";
+            nextError = "профиль Antidebot не найден";
+          } else if (elapsedMs >= options.pendingStaleMs * 2) {
+            nextStatus = "error";
+            nextError = safe;
+          } else {
+            continue;
+          }
+        }
+      }
+
+      if (!nextStatus) continue;
       const [restored] = await deps.db
         .update(keySets)
         .set({
-          elevenlabsMcpLastStatus: statusRes.status,
+          elevenlabsMcpLastStatus: nextStatus,
           elevenlabsMcpLastError: nextError,
-          elevenlabsMcpProxyExitIp: statusRes.proxy_exit_ip ?? row.elevenlabsMcpProxyExitIp,
+          elevenlabsMcpProxyExitIp: nextProxyExitIp,
           elevenlabsMcpCheckedAt: now,
           updatedAt: now,
         })
@@ -208,11 +246,9 @@ async function recoverStalePendingMcp(
           eq(keySets.id, row.id),
           eq(keySets.enabled, true),
           eq(keySets.elevenlabsMcpProfileId, profileId),
-          eq(keySets.elevenlabsMcpToken, storedToken),
+          isNull(keySets.elevenlabsMcpToken),
           eq(keySets.elevenlabsMcpLastStatus, "pending"),
-          row.elevenlabsMcpCheckedAt
-            ? eq(keySets.elevenlabsMcpCheckedAt, row.elevenlabsMcpCheckedAt)
-            : and(isNull(keySets.elevenlabsMcpCheckedAt), eq(keySets.updatedAt, row.updatedAt)),
+          snapshotWhere,
           isNull(keySets.archivedAt),
         ))
         .returning({ id: keySets.id });
@@ -221,13 +257,134 @@ async function recoverStalePendingMcp(
         if (deps.bus) await notifyKeySetUsers({ db: deps.db, bus: deps.bus }, row.id).catch(() => {});
         recovered++;
       }
-    } catch (error) {
-      if (options.isStopped()) break;
-      const safe = sanitizeSecretText(error instanceof Error ? error.message : String(error), [gatewayToken]) ?? "ошибка проверки MCP";
-      logWarning("antidebot.mcp_stale_pending_check_failed", `MCP-набор «${row.name}»: ${safe}`, {
-        module: "antidebot/keepalive",
-        details: { keySetId: row.id },
-      });
+      continue;
+    }
+
+    let nextStatus: string | null = null;
+    let nextError: string | null = null;
+    let nextProxyExitIp: string | null = row.elevenlabsMcpProxyExitIp;
+
+    const tokenState = readableKey(cipher, row, "elevenlabsMcpToken");
+    const hasReadableToken = Boolean(row.elevenlabsMcpUrl && !tokenState.unreadable && tokenState.value);
+    const gatewayToken = hasReadableToken ? tokenState.value! : null;
+    const baseUrl = extractAntidebotBaseUrl(row.elevenlabsMcpUrl) ?? deps.config.antidebot?.baseUrl;
+
+    let needMasterCheck = !hasReadableToken;
+
+    if (hasReadableToken && baseUrl && gatewayToken) {
+      const client = createAntidebotClient({ baseUrl, fetch: options.fetch, signal: options.signal });
+      try {
+        const statusRes = await client.mcpStatus(profileId, gatewayToken);
+        if (options.isStopped()) break;
+        if (statusRes.status === "pending") {
+          const expMs = parseExpiresAtMs(statusRes.pending_expires_at);
+          if (expMs !== null ? expMs > now.getTime() : elapsedMs < options.pendingStaleMs * 2) continue;
+          nextStatus = "disconnected";
+          nextError = "время ожидания подтверждения MCP истекло";
+          nextProxyExitIp = statusRes.proxy_exit_ip ?? row.elevenlabsMcpProxyExitIp;
+        } else {
+          nextStatus = statusRes.status;
+          nextError = sanitizeSecretText(statusRes.last_error, [gatewayToken]);
+          nextProxyExitIp = statusRes.proxy_exit_ip ?? row.elevenlabsMcpProxyExitIp;
+        }
+      } catch (error) {
+        if (options.isStopped()) break;
+        const safe = sanitizeSecretText(error instanceof Error ? error.message : String(error), [gatewayToken]) ?? "ошибка проверки MCP";
+        logWarning("antidebot.mcp_stale_pending_check_failed", `MCP-набор «${row.name}»: ${safe}`, {
+          module: "antidebot/keepalive",
+          details: { keySetId: row.id },
+        });
+        if (error instanceof AntidebotError && (error.status === 401 || error.status === 404)) {
+          needMasterCheck = true;
+        } else if (elapsedMs >= options.pendingStaleMs * 2) {
+          nextStatus = "error";
+          nextError = safe;
+        } else {
+          continue;
+        }
+      }
+    } else if (hasReadableToken && !baseUrl) {
+      needMasterCheck = true;
+    }
+
+    if (needMasterCheck) {
+      const cfg = deps.config.antidebot;
+      if (!cfg) {
+        nextStatus = "error";
+        nextError = tokenState.unreadable
+          ? "токен MCP ElevenLabs не расшифровывается"
+          : !row.elevenlabsMcpUrl
+            ? "не задан адрес подключения MCP"
+            : "старый токен MCP больше не действует — повторите подключение";
+      } else {
+        const masterClient = createAntidebotClient({ baseUrl: cfg.baseUrl, apiToken: cfg.apiToken, fetch: options.fetch, signal: options.signal });
+        try {
+          const statusRes = await masterClient.mcpStatus(profileId);
+          if (options.isStopped()) break;
+          if (statusRes.status === "pending") {
+            const expMs = parseExpiresAtMs(statusRes.pending_expires_at);
+            if (expMs !== null ? expMs > now.getTime() : elapsedMs < options.pendingStaleMs * 2) continue;
+            nextStatus = "disconnected";
+            nextError = "время ожидания подтверждения MCP истекло";
+            nextProxyExitIp = statusRes.proxy_exit_ip ?? row.elevenlabsMcpProxyExitIp;
+          } else if (statusRes.status === "connected") {
+            // Старый gateway_token в БД уже не действует (401/нечитаем) или не задан адрес MCP, поэтому не переводим в connected
+            nextStatus = "error";
+            nextError = tokenState.unreadable
+              ? "токен MCP ElevenLabs не расшифровывается — восстановите подключение MCP"
+              : !row.elevenlabsMcpUrl
+                ? "не задан адрес подключения MCP — восстановите подключение MCP"
+                : "токен MCP устарел — восстановите подключение MCP";
+            nextProxyExitIp = statusRes.proxy_exit_ip ?? row.elevenlabsMcpProxyExitIp;
+          } else {
+            nextStatus = statusRes.status;
+            nextError = sanitizeSecretText(statusRes.last_error, [cfg.apiToken]);
+            nextProxyExitIp = statusRes.proxy_exit_ip ?? row.elevenlabsMcpProxyExitIp;
+          }
+        } catch (error) {
+          if (options.isStopped()) break;
+          const safe = sanitizeSecretText(error instanceof Error ? error.message : String(error), [cfg.apiToken]) ?? "ошибка проверки MCP";
+          logWarning("antidebot.mcp_stale_pending_check_failed", `MCP-набор «${row.name}»: ${safe}`, {
+            module: "antidebot/keepalive",
+            details: { keySetId: row.id },
+          });
+          if (error instanceof AntidebotError && error.status === 404) {
+            nextStatus = "disconnected";
+            nextError = "профиль Antidebot не найден";
+          } else if (elapsedMs >= options.pendingStaleMs * 2) {
+            nextStatus = "error";
+            nextError = safe;
+          } else {
+            continue;
+          }
+        }
+      }
+    }
+
+    if (!nextStatus) continue;
+    const [restored] = await deps.db
+      .update(keySets)
+      .set({
+        elevenlabsMcpLastStatus: nextStatus,
+        elevenlabsMcpLastError: nextError,
+        elevenlabsMcpProxyExitIp: nextProxyExitIp,
+        elevenlabsMcpCheckedAt: now,
+        updatedAt: now,
+      })
+      .where(and(
+        eq(keySets.id, row.id),
+        eq(keySets.enabled, true),
+        eq(keySets.elevenlabsMcpProfileId, profileId),
+        eq(keySets.elevenlabsMcpToken, storedToken),
+        eq(keySets.elevenlabsMcpLastStatus, "pending"),
+        snapshotWhere,
+        isNull(keySets.archivedAt),
+      ))
+      .returning({ id: keySets.id });
+    if (restored) {
+      keySetsOf(deps).invalidate(row.id);
+      if (deps.bus) await notifyKeySetUsers({ db: deps.db, bus: deps.bus }, row.id).catch(() => {});
+      recovered++;
     }
   }
   return recovered;
@@ -332,6 +489,11 @@ export async function runMcpKeepalivePass(deps: KeepaliveDeps, options: Keepaliv
           elevenlabsMcpCheckedAt: now,
         })
         .where(rowWhere);
+
+      if (row.elevenlabsMcpLastStatus !== nextStatus) {
+        keySetsOf(deps).invalidate(row.id);
+        if (deps.bus) await notifyKeySetUsers({ db: deps.db, bus: deps.bus }, row.id).catch(() => {});
+      }
 
       if (DEGRADED_STATUSES.has(nextStatus) && row.elevenlabsMcpLastStatus !== nextStatus) {
         logWarning("antidebot.mcp_keepalive_degraded", `MCP-набор «${row.name}» перешёл в статус ${nextStatus}${nextError ? `: ${nextError}` : ""}`, {

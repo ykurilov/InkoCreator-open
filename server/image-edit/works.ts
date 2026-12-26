@@ -100,7 +100,7 @@ export async function editByClientId(
 
 export function editGenerationValues(userId: string, loaded: LoadedSource, work: Omit<EditWork, "file">, origin: EditOrigin, size: { width: number; height: number }, now: Date) {
   return {
-    id: newId(), providerTaskId: crypto.randomUUID(), userId, clientId: origin.clientId, requestHash: origin.requestHash,
+    id: newId(), providerTaskId: crypto.randomUUID(), provider: "local" as const, userId, clientId: origin.clientId, requestHash: origin.requestHash,
     prompt: loaded.referenceId ? work.label : loaded.prompt, modelId: work.modelId, kind: "image" as const,
     params: { kind: "image" as const, resolution: `${size.width}×${size.height}`, aspect: `${size.width}:${size.height}`, width: size.width, height: size.height, ...work.params },
     count: 1, pricePerImage: work.price ?? 0, priceTotal: work.price ?? 0, priceVersion: work.modelId,

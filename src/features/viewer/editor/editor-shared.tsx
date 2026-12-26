@@ -64,6 +64,22 @@ export async function decodeGrayMask(src: string, longSide?: number): Promise<Ar
   return { data, width: pixels.width, height: pixels.height };
 }
 
+export function useBeforeUnload(active: boolean | RefObject<boolean> | (() => boolean)) {
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      const current = activeRef.current;
+      const warn = typeof current === "function" ? current() : typeof current === "boolean" ? current : current.current;
+      if (!warn) return;
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+}
+
 export function useEditorShell({
   onClose, leaveRef, savingRef, unsavedRef, rootRef, openMenuRef,
 }: {
@@ -86,6 +102,7 @@ export function useEditorShell({
     return () => { if (leaveRef.current === requestLeave) leaveRef.current = null; };
   }, [leaveRef, requestLeave]);
   useEffect(() => holdStaleReload(), []);
+  useBeforeUnload(() => unsavedRef.current || savingRef.current);
   const backRef = useRef<{ open: () => void } | null>(null);
   const onBack = useCallback((open: boolean) => {
     if (open) return;

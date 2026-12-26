@@ -53,5 +53,11 @@ test("админ фильтрует пользователей, видит, ск
     `second-${unique}@test.local`,
   ]);
 
+  // Сразу после ввода нового запроса (до окончания debounce) ссылка CSV уже содержит новый query.
+  const instantQuery = `first-${unique}`;
+  await page.getByLabel("Поиск по почте и имени").fill(instantQuery);
+  const immediateHref = await page.getByTestId("admin-users-csv").getAttribute("href");
+  expect(immediateHref).toContain(`query=${encodeURIComponent(instantQuery)}`);
+
   await noHorizontalScroll(page);
 });

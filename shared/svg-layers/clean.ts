@@ -84,7 +84,7 @@ function onlyLocalUrls(value: string): boolean {
     let j = at + 3;
     while (isCssSpace(value[j])) j += 1;
     if (value[j] !== "(") {
-      i = at + 3;
+      i = j;
       continue;
     }
     const close = value.indexOf(")", j + 1);

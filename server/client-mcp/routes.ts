@@ -1,10 +1,12 @@
 // Маршруты клиентского MCP: /mcp (Bearer, Stateless Streamable HTTP) и /api/mcp-token (сессия + CSRF).
 import type { Context, MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { hasMcpAccess } from "@shared/api/common";
 import * as access from "../access/index.ts";
 import type { AppDeps, ModuleRoutes } from "../deps.ts";
 import { noteRequestUser } from "../error-log/index.ts";
 import { clientAddressOf } from "../http/client-address.ts";
+import { forbidden } from "../http/errors.ts";
 import { handleMcpMessage, jsonRpcError } from "./protocol.ts";
 import { authenticateBearer, getTokenStatus, issueToken, revokeToken, type AuthenticatedMcpUser } from "./tokens.ts";
 
@@ -95,13 +97,16 @@ export function clientMcpRoutes(onLaunched: () => void): ModuleRoutes {
     app.use("/mcp", noStore);
 
     // REST-управление личным MCP-ключом в кабинете клиента (защищено сессией и CSRF из /api/*).
-    app.get("/api/mcp-token", access.requireUser(deps), async (c) =>
-      c.json(await getTokenStatus(deps, c.var.user.id, c.req.url, c.req.raw.headers)),
-    );
-    app.post("/api/mcp-token", access.requireUser(deps), async (c) =>
-      c.json(await issueToken(deps, c.var.user.id, c.req.url, c.req.raw.headers), 201),
-    );
+    app.get("/api/mcp-token", access.requireUser(deps), async (c) => {
+      if (!hasMcpAccess(c.var.user)) throw forbidden("Доступ к ИИ-агенту (MCP) не подключён");
+      return c.json(await getTokenStatus(deps, c.var.user.id, c.req.url, c.req.raw.headers));
+    });
+    app.post("/api/mcp-token", access.requireUser(deps), async (c) => {
+      if (!hasMcpAccess(c.var.user)) throw forbidden("Доступ к ИИ-агенту (MCP) не подключён");
+      return c.json(await issueToken(deps, c.var.user.id, c.req.url, c.req.raw.headers, { sessionId: c.var.session.id }), 201);
+    });
     app.delete("/api/mcp-token", access.requireUser(deps), async (c) => {
+      if (!hasMcpAccess(c.var.user)) throw forbidden("Доступ к ИИ-агенту (MCP) не подключён");
       await revokeToken(deps, c.var.user.id);
       return c.body(null, 204);
     });
@@ -112,7 +117,8 @@ export function clientMcpRoutes(onLaunched: () => void): ModuleRoutes {
       async (c, next) => {
         const auth = await requireMcpBearer(c, deps);
         if (auth instanceof Response) return auth;
-        c.set("user", auth);
+        c.set("user", { id: auth.id, email: auth.email, name: auth.name, role: auth.role, mcpEnabled: true });
+        c.set("session", { id: "mcp", accessUntil: auth.accessUntil });
         return next();
       },
       mcpLimit,
@@ -121,6 +127,7 @@ export function clientMcpRoutes(onLaunched: () => void): ModuleRoutes {
         const outcome = await handleMcpMessage(rawBody, {
           deps,
           userId: c.var.user.id,
+          accessUntil: c.var.session.accessUntil,
           requestUrl: c.req.url,
           requestHeaders: c.req.raw.headers,
           signal: c.req.raw.signal,

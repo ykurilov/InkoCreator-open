@@ -17,6 +17,8 @@ type LoginOptions = {
   keySetId?: string | null;
   /** Своя наценка клиента; не задана — общая из настроек сервиса. */
   priceMarkup?: number | null;
+  /** Персональный доступ к клиентскому MCP (по умолчанию выключен). */
+  mcpEnabled?: boolean;
 };
 
 /**
@@ -40,6 +42,7 @@ export async function loginAs(db: Db, options: LoginOptions = {}) {
       accessUntil: options.accessUntil ?? null,
       keySetId: options.keySetId === undefined ? await defaultTestKeySet(db) : options.keySetId,
       priceMarkup: options.priceMarkup ?? null,
+      mcpEnabled: options.mcpEnabled ?? false,
     })
     .returning();
   const token = await createSession(db, id, new Date());

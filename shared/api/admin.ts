@@ -30,9 +30,10 @@ export const adminUserSchema = z.object({
   priceMarkup: z.number().nullable(),
   creditCurrency: currencySchema.nullish(),
   creditScale: creditScaleSchema.nullish(),
+  mcpEnabled: z.boolean(),
 });
 export type AdminUser = z.infer<typeof adminUserSchema>;
-export type ListUsersResponse = { users: AdminUser[]; total: number; limit: number };
+export type ListUsersResponse = { users: AdminUser[]; total: number; limit: number; offset?: number };
 
 export { MAX_GRANT };
 
@@ -58,6 +59,7 @@ export const createUserBodySchema = z.object({
   creditScale: creditScaleSchema.nullish(),
   accessUntil: nullishIsoDate(),
   grant: grantBodySchema.nullish(),
+  mcpEnabled: z.boolean().optional(),
 }).refine(hasRate, "Укажите курс кредитов");
 export type CreateUserBody = z.input<typeof createUserBodySchema>;
 export type UserResponse = { user: AdminUser };
@@ -71,8 +73,8 @@ export const updateUserBodySchema = z
     priceMarkup: priceMarkupSchema.nullable().optional(),
     creditCurrency: currencySchema.nullish(),
     creditScale: creditScaleSchema.nullish(),
+    mcpEnabled: z.boolean().optional(),
   })
-  .refine(hasRate, "Укажите курс кредитов")
   .refine((body) => Object.values(body).some((v) => v !== undefined), "Нечего менять");
 export type UpdateUserBody = z.input<typeof updateUserBodySchema>;
 

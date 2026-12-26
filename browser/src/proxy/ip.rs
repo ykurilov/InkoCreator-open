@@ -4,6 +4,16 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+/// Strips surrounding whitespace and one pair of outer `[...]` brackets.
+pub(crate) fn strip_brackets(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .map(str::trim)
+        .unwrap_or(trimmed)
+}
+
 /// Canonicalizes an IPv4 or IPv6 address string.
 ///
 /// - Strips surrounding whitespace and one pair of outer `[...]` brackets.

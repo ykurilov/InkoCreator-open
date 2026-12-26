@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { accessAfterHours, accessEndFields, accessEndIso, accessZone, formatDate, buildInviteText, datePresetValue, formatDay, formatExpiringSummary } from "@/features/admin/format";
+import { hasMcpAccess } from "@shared/api/common";
+import { accessAfterHours, accessEndFields, accessEndIso, accessZone, formatDate, buildInviteText, datePresetValue, formatDay, formatExpiringSummary, resolveProfileDraft } from "@/features/admin/format";
 
 describe("formatExpiringSummary", () => {
   it("возвращает null, если срочных кредитов нет", () => {
@@ -44,12 +45,25 @@ describe("окончание доступа", () => {
   it("сохраняет часы и минуты, включая полночь, в местном времени", () => {
     for (const time of ["00:00", "09:07", "23:59"]) {
       const input = { date: "2027-01-05", time };
-      expect(accessEndFields(accessEndIso(input))).toEqual(input);
+      const iso = accessEndIso(input);
+      expect(accessEndFields(iso)).toEqual({ ...input, exactIso: iso! });
     }
   });
 
-  it("срок на три часа переходит на следующий день", () => {
-    expect(accessAfterHours(3, new Date(2026, 11, 31, 22, 15))).toEqual({ date: "2027-01-01", time: "01:15" });
+  it("срок на три часа переходит на следующий день и сохраняет точный exactIso", () => {
+    const now = new Date(2026, 11, 31, 22, 15);
+    const end = accessAfterHours(3, now);
+    const expectedIso = new Date(2027, 0, 1, 1, 15).toISOString();
+    expect(end).toEqual({ date: "2027-01-01", time: "01:15", exactIso: expectedIso });
+    expect(accessEndIso(end)).toBe(expectedIso);
+  });
+
+  it("accessEndIso отдаёт exactIso без перепарсинга при неоднозначном часе DST", () => {
+    // Даже если локальное время date+time указывает на первое наступление часа, exactIso сохраняет точный момент.
+    const secondOccurrence = "2026-10-25T01:30:00.000Z";
+    expect(accessEndIso({ date: "2026-10-25", time: "02:30", exactIso: secondOccurrence })).toBe(secondOccurrence);
+    // При ручном редактировании без exactIso парсит локальные date+time.
+    expect(accessEndIso({ date: "2027-01-05", time: "14:00" })).toBe(new Date(2027, 0, 5, 14, 0).toISOString());
   });
 });
 
@@ -94,5 +108,66 @@ describe("buildInviteText", () => {
     });
     expect(text).not.toContain("Кредиты:");
     expect(text).not.toContain("Доступ до:");
+  });
+});
+
+describe("resolveProfileDraft", () => {
+  it("показывает свежие значения нетронутых полей и включает в PATCH только отредактированные поля", () => {
+    const staleUser = { role: "user" as const, name: "Старое", keySetId: "set-a", creditCurrency: "RUB" as const, creditScale: 0.002, mcpEnabled: false };
+    const freshUser = { role: "user" as const, name: "Старое", keySetId: "set-b", creditCurrency: "EUR" as const, creditScale: 0.5, mcpEnabled: true };
+
+    // Админ редактировал только имя поверх устаревшего кэша, затем пришёл свежий user.
+    const resolved = resolveProfileDraft(freshUser, { name: "Новое имя" });
+    expect(resolved.name).toBe("Новое имя");
+    expect(resolved.keySetId).toBe("set-b");
+    expect(resolved.currency).toBe("EUR");
+    expect(resolved.scaleInput).toBe("2");
+    expect(resolved.mcpEnabled).toBe(true);
+    expect(resolved.changes).toEqual({ name: "Новое имя" });
+    expect(resolved.changed).toBe(true);
+    expect(resolved.rateValid).toBe(true);
+
+    // Если админ сменил только валюту/курс — старое имя, набор и mcpEnabled не отправляются.
+    const rateOnly = resolveProfileDraft(staleUser, { currency: "USD", scaleInput: "100" });
+    expect(rateOnly.changes).toEqual({ creditCurrency: "USD", creditScale: 0.01 });
+  });
+
+  it("учитывает mcpEnabled для клиента и не формирует изменений по mcpEnabled для админа", () => {
+    const client = { role: "user" as const, name: "Иван", keySetId: null, creditCurrency: null, creditScale: null, mcpEnabled: false };
+
+    const enabled = resolveProfileDraft(client, { mcpEnabled: true });
+    expect(enabled.mcpEnabled).toBe(true);
+    expect(enabled.changes).toEqual({ mcpEnabled: true });
+    expect(enabled.changed).toBe(true);
+
+    const same = resolveProfileDraft(client, { mcpEnabled: false });
+    expect(same.mcpEnabled).toBe(false);
+    expect(same.changes).toEqual({});
+    expect(same.changed).toBe(false);
+
+    const disabled = resolveProfileDraft({ ...client, mcpEnabled: true }, { mcpEnabled: false });
+    expect(disabled.mcpEnabled).toBe(false);
+    expect(disabled.changes).toEqual({ mcpEnabled: false });
+    expect(disabled.changed).toBe(true);
+
+    const admin = { role: "admin" as const, name: "Админ", keySetId: null, creditCurrency: null, creditScale: null, mcpEnabled: false };
+    const adminTouched = resolveProfileDraft(admin, { mcpEnabled: false });
+    expect(adminTouched.mcpEnabled).toBe(true);
+    expect(adminTouched.changes).toEqual({});
+    expect(adminTouched.changed).toBe(false);
+
+    const adminEnableAttempt = resolveProfileDraft(admin, { mcpEnabled: true });
+    expect(adminEnableAttempt.changes).toEqual({});
+    expect(adminEnableAttempt.changed).toBe(false);
+  });
+});
+
+describe("hasMcpAccess", () => {
+  it("всегда разрешает админам и проверяет mcpEnabled у клиентов", () => {
+    expect(hasMcpAccess({ role: "admin", mcpEnabled: false })).toBe(true);
+    expect(hasMcpAccess({ role: "admin" })).toBe(true);
+    expect(hasMcpAccess({ role: "user", mcpEnabled: true })).toBe(true);
+    expect(hasMcpAccess({ role: "user", mcpEnabled: false })).toBe(false);
+    expect(hasMcpAccess({ role: "user" })).toBe(false);
   });
 });

@@ -1,8 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AdminKeySet, AntidebotMcpStatusResponse } from "@shared/api/key-sets";
 import {
+  MCP_PENDING_TTL_MS,
+  createKeySetExpansionState,
   dateInputAfterDays,
   dateInputEndOfMonth,
+  expandKeySet,
   formatProxyLocation,
   formatRemainingCountdown,
   humanizeMcpError,
@@ -14,6 +17,8 @@ import {
   sameUserIdOrder,
   sortKeySetsByPriority,
   splitCreditsPair,
+  syncKeySetExpansion,
+  toggleKeySetExpanded,
 } from "@/features/admin/mcp-status";
 
 function makeMcpSet(overrides: Partial<AdminKeySet> = {}): AdminKeySet {
@@ -59,14 +64,48 @@ describe("mcpConnectionView", () => {
     expect(view).toEqual({ kind: "connected", label: "MCP подключён", tone: "success", isRecovery: false });
   });
 
-  it("во время опроса или в статусе pending показывает «Ждём подтверждения в браузере»", () => {
-    expect(mcpConnectionView(makeMcpSet({ elevenlabsMcpLastStatus: "pending" }), false).label).toBe("Ждём подтверждения в браузере");
+  it("во время опроса или в свежем статусе pending показывает «Ждём подтверждения в браузере»", () => {
+    const checkedAt = "2026-12-21T10:00:00.000Z";
+    const withinTtl = Date.parse("2026-12-21T10:04:00.000Z");
+    expect(
+      mcpConnectionView(
+        makeMcpSet({ elevenlabsMcpLastStatus: "pending", elevenlabsMcpCheckedAt: checkedAt }),
+        false,
+        withinTtl,
+      ),
+    ).toEqual({
+      kind: "pending",
+      label: "Ждём подтверждения в браузере",
+      tone: "live",
+      isRecovery: false,
+    });
     expect(mcpConnectionView(makeMcpSet(), true)).toEqual({
       kind: "pending",
       label: "Ждём подтверждения в браузере",
       tone: "live",
       isRecovery: false,
     });
+  });
+
+  it("просроченный pending без активного опроса показывает ошибку «Подтверждение истекло» и режим восстановления (после 15 минут)", () => {
+    const checkedAt = "2026-12-21T10:00:00.000Z";
+    const atElevenMin = Date.parse("2026-12-21T10:11:00.000Z");
+    const afterTtl = Date.parse("2026-12-21T10:16:00.000Z");
+    const pendingSet = makeMcpSet({ elevenlabsMcpLastStatus: "pending", elevenlabsMcpCheckedAt: checkedAt });
+    expect(MCP_PENDING_TTL_MS).toBe(15 * 60_000);
+    expect(mcpConnectionView(pendingSet, false, atElevenMin)).toEqual({
+      kind: "pending",
+      label: "Ждём подтверждения в браузере",
+      tone: "live",
+      isRecovery: false,
+    });
+    expect(mcpConnectionView(pendingSet, false, afterTtl)).toEqual({
+      kind: "broken",
+      label: "Подтверждение истекло",
+      tone: "danger",
+      isRecovery: true,
+    });
+    expect(isKeySetProblematic(pendingSet, afterTtl)).toBe(true);
   });
 
   it("при карантине прокси показывает «Прокси недоступен» и режим восстановления", () => {
@@ -151,14 +190,14 @@ describe("keySetOptionView", () => {
 });
 
 describe("mcpPendingDeadline", () => {
-  it("считает оставшийся срок от исходного elevenlabsMcpCheckedAt (10 минут), не сбрасывая таймер", () => {
+  it("считает оставшийся срок от исходного elevenlabsMcpCheckedAt (15 минут, вровень с сервером), не сбрасывая таймер", () => {
     const checkedAt = "2026-12-21T10:00:00.000Z";
     const keySet = makeMcpSet({ elevenlabsMcpLastStatus: "pending", elevenlabsMcpCheckedAt: checkedAt });
-    const fourMinLater = Date.parse("2026-12-21T10:04:00.000Z");
     const elevenMinLater = Date.parse("2026-12-21T10:11:00.000Z");
+    const sixteenMinLater = Date.parse("2026-12-21T10:16:00.000Z");
 
-    expect(mcpPendingDeadline(keySet, fourMinLater)).toBe(Date.parse(checkedAt) + 10 * 60_000);
-    expect(mcpPendingDeadline(keySet, elevenMinLater)).toBeNull();
+    expect(mcpPendingDeadline(keySet, elevenMinLater)).toBe(Date.parse(checkedAt) + 15 * 60_000);
+    expect(mcpPendingDeadline(keySet, sixteenMinLater)).toBeNull();
   });
 
   it("возвращает null для архивного или не-pending набора", () => {
@@ -328,5 +367,89 @@ describe("сортировка, таймер и даты для карточек
     expect(dateInputAfterDays(7, base)).toBe("2026-12-29");
     expect(dateInputAfterDays(30, base)).toBe("2027-01-21");
     expect(dateInputEndOfMonth(base)).toBe("2026-12-31");
+  });
+});
+
+describe("раскрытие и авто-раскрытие списка наборов MCP", () => {
+  const now = Date.parse("2026-12-21T10:05:00.000Z");
+
+  it("по умолчанию держит наборы свёрнутыми, а клики позволяют раскрывать несколько и сворачивать обратно", () => {
+    const idle = makeMcpSet({ id: "ks-1" });
+    const connected = makeMcpSet({ id: "ks-2", elevenlabsMcpConnected: true, elevenlabsMcpLastStatus: "connected" });
+
+    let state = syncKeySetExpansion(createKeySetExpansionState(), [idle, connected], null, now);
+    expect([...state.expandedIds]).toEqual([]);
+
+    state = toggleKeySetExpanded(state, "ks-1");
+    state = toggleKeySetExpanded(state, "ks-2");
+    expect([...state.expandedIds]).toEqual(["ks-1", "ks-2"]);
+
+    state = toggleKeySetExpanded(state, "ks-1");
+    expect([...state.expandedIds]).toEqual(["ks-2"]);
+  });
+
+  it("автоматически раскрывает целевой набор по ?set=<id> и новый набор, но уважает ручное сворачивание", () => {
+    const a = makeMcpSet({ id: "ks-a" });
+    const b = makeMcpSet({ id: "ks-b", archived: true });
+
+    let state = syncKeySetExpansion(createKeySetExpansionState(), [a, b], "ks-b", now);
+    expect(state.expandedIds.has("ks-b")).toBe(true);
+    expect(state.expandedIds.has("ks-a")).toBe(false);
+
+    // Ручное сворачивание сохраняется при повторной синхронизации после рефетча.
+    state = toggleKeySetExpanded(state, "ks-b");
+    expect(state.expandedIds.has("ks-b")).toBe(false);
+    const afterRefetch = syncKeySetExpansion(state, [a, b], "ks-b", now);
+    expect(afterRefetch).toBe(state);
+    expect(afterRefetch.expandedIds.has("ks-b")).toBe(false);
+
+    // Переход на другой ?set=<id> раскрывает новый целевой набор.
+    state = syncKeySetExpansion(state, [a, b], "ks-a", now);
+    expect(state.expandedIds.has("ks-a")).toBe(true);
+
+    // Создание нового набора сразу раскрывает его.
+    state = expandKeySet(state, "ks-new");
+    expect(state.expandedIds.has("ks-new")).toBe(true);
+  });
+
+  it("автоматически раскрывает активный pending-набор, но не просроченный и не архивный", () => {
+    const activePending = makeMcpSet({
+      id: "ks-pending",
+      elevenlabsMcpLastStatus: "pending",
+      elevenlabsMcpCheckedAt: "2026-12-21T10:02:00.000Z",
+    });
+    const expiredPending = makeMcpSet({
+      id: "ks-expired",
+      elevenlabsMcpLastStatus: "pending",
+      elevenlabsMcpCheckedAt: "2026-12-21T09:50:00.000Z",
+    });
+    const archivedPending = makeMcpSet({
+      id: "ks-archived",
+      archived: true,
+      elevenlabsMcpLastStatus: "pending",
+      elevenlabsMcpCheckedAt: "2026-12-21T10:03:00.000Z",
+    });
+
+    let state = syncKeySetExpansion(
+      createKeySetExpansionState(),
+      [activePending, expiredPending, archivedPending],
+      null,
+      now,
+    );
+    expect([...state.expandedIds]).toEqual(["ks-pending"]);
+
+    // После завершения подключения набор остаётся открытым, чтобы админ увидел итог.
+    const finished = { ...activePending, elevenlabsMcpConnected: true, elevenlabsMcpLastStatus: "connected" };
+    state = syncKeySetExpansion(state, [finished, expiredPending, archivedPending], null, now);
+    expect(state.expandedIds.has("ks-pending")).toBe(true);
+
+    // Если админ свернул pending-набор вручную, рефетч не раскрывает его обратно.
+    const collapsed = toggleKeySetExpanded(
+      syncKeySetExpansion(createKeySetExpansionState(), [activePending], null, now),
+      "ks-pending",
+    );
+    const resynced = syncKeySetExpansion(collapsed, [activePending], null, now);
+    expect(resynced).toBe(collapsed);
+    expect(resynced.expandedIds.has("ks-pending")).toBe(false);
   });
 });

@@ -5,6 +5,7 @@ import type { AppDeps, ModuleRoutes } from "../deps.ts";
 import { requestHashOf } from "../generation/launch.ts";
 import { HttpError, invalid } from "../http/errors.ts";
 import { ownReferences } from "../references/index.ts";
+import { FaceDetectorUnavailableError } from "./layout.ts";
 import { buildCharacterSheet, characterSheetByClientId } from "./sheets.ts";
 
 // HTTP карты персонажа: клиент собирает её сам из своих фото («+» → «Создать карту персонажа»).
@@ -75,6 +76,9 @@ export async function createCharacterSheetForUser(
       response: { reference, resultId: output.resultId, bodyFaceFound: output.faceFound.at(-1) ?? false },
     };
   } catch (error) {
+    if (error instanceof FaceDetectorUnavailableError) {
+      throw new HttpError(503, "unavailable", "Сервис обработки временно недоступен, попробуйте позже");
+    }
     if (clientId && requestHash && !(error instanceof HttpError) && isUniqueViolation(error)) {
       const raced = await repeatedSheet(deps, userId, clientId, requestHash);
       if (raced) return { created: false, response: raced };

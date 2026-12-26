@@ -1,0 +1,1 @@
+ALTER TABLE "users" ADD COLUMN "mcp_enabled" boolean DEFAULT false NOT NULL;

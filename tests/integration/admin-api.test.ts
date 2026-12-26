@@ -104,6 +104,38 @@ describe("PATCH /api/admin/users/:id", () => {
     expect(await response.json()).toMatchObject({ error: "conflict", message: "Себе закрыть доступ нельзя" });
     expect((await db.select().from(users).where(eq(users.id, session.user.id)))[0]!.access).not.toBe("blocked");
   });
+
+  it("валюта и курс проверяются по итоговому состоянию в БД", async () => {
+    const { db, send } = await asAdmin();
+    const target = (await loginAs(db)).user;
+    const path = `/api/admin/users/${target.id}`;
+
+    // 1. Валидный creditScale без валюты допустим (200), отображение остаётся в кредитах.
+    expect((await send("PATCH", path, { creditScale: 500 })).status).toBe(200);
+
+    // Задаём валидную пару.
+    expect((await send("PATCH", path, { creditCurrency: "RUB", creditScale: 500 })).status).toBe(200);
+
+    // 2. Сброс одного creditScale в null при живой валюте → 422, в БД курс не сбрасывается.
+    const dropScale = await send("PATCH", path, { creditScale: null });
+    expect(dropScale.status).toBe(422);
+    expect(await dropScale.json()).toMatchObject({ error: "invalid", message: "Укажите курс кредитов" });
+    expect((await db.select().from(users).where(eq(users.id, target.id)))[0]).toMatchObject({ creditCurrency: "RUB", creditScale: 500 });
+
+    // 3. Смена только creditCurrency при валидном creditScale в БД → 200, курс сохраняется.
+    const changeCurrencyOnly = await send("PATCH", path, { creditCurrency: "EUR" });
+    expect(changeCurrencyOnly.status).toBe(200);
+    expect((await changeCurrencyOnly.json()).user).toMatchObject({ creditCurrency: "EUR", creditScale: 500 });
+
+    // 4. Сброс валюты в null очищает и курс в БД.
+    const clearCurrency = await send("PATCH", path, { creditCurrency: null });
+    expect(clearCurrency.status).toBe(200);
+    expect((await clearCurrency.json()).user).toMatchObject({ creditCurrency: null, creditScale: null });
+    expect((await db.select().from(users).where(eq(users.id, target.id)))[0]).toMatchObject({ creditCurrency: null, creditScale: null });
+
+    // 5. Установка валюты без курса в БД → 422.
+    expect((await send("PATCH", path, { creditCurrency: "USD" })).status).toBe(422);
+  });
 });
 
 describe("POST /api/admin/users/:id/grants", () => {
@@ -248,6 +280,7 @@ describe("GET /api/admin/users", () => {
       priceMarkup: null,
       creditScale: null,
       creditCurrency: null,
+      mcpEnabled: false,
     });
   });
 

@@ -82,11 +82,13 @@ describe("постоянная ссылка студии на файл", () => {
     expect(response.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
   });
 
-  it("подписанная ссылка по-прежнему открывается без входа", async () => {
+  it("подписанная ссылка по-прежнему открывается без входа и отдаёт Cache-Control: private, no-store", async () => {
     const t = await setup();
     const url = signedUrl(t.deps.config, t.saved.thumbKey);
     expect(url).toMatch(/\?exp=\d+&sig=/);
-    expect((await t.open(url)).status).toBe(200);
+    const response = await t.open(url);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
   });
 
   it("испорченная подпись не пропускает и по входу владельца: ссылка с подписью проверяется только подписью", async () => {

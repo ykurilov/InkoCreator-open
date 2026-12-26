@@ -10,7 +10,7 @@ import type { PacingCategory } from "./pacing-queue.ts";
 
 const DEFAULT_LEASE_MS = 75_000;
 const MIN_WAIT_MS = 25;
-const MAX_WAIT_MS = 250;
+const MAX_WAIT_MS = 1_000;
 const TOUCH_EVERY_MS = 15_000;
 
 export type McpSlotLease = {
@@ -38,12 +38,14 @@ export function createDbMcpCoordinator(params: {
   keySetId: string;
   leaseMs?: number;
   renewIntervalMs?: number;
+  maxWaitMs?: number;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
 }): McpCrossProcessCoordinator {
   const { db, keySetId } = params;
   const leaseMs = params.leaseMs ?? DEFAULT_LEASE_MS;
   const renewIntervalMs = params.renewIntervalMs ?? Math.max(1_000, Math.floor(leaseMs / 3));
+  const maxWaitMs = params.maxWaitMs ?? MAX_WAIT_MS;
   const sleep = params.sleep ?? defaultSleep;
   const now = params.now ?? Date.now;
 
@@ -54,10 +56,10 @@ export function createDbMcpCoordinator(params: {
         const [slot] = await tx.select().from(mcpPacingSlots).where(eq(mcpPacingSlots.keySetId, keySetId));
         const cur = now();
         if (slot?.holderId && slot.busyUntil && slot.busyUntil.getTime() > cur) {
-          return { acquired: false as const, waitMs: Math.min(MAX_WAIT_MS, Math.max(MIN_WAIT_MS, slot.busyUntil.getTime() - cur)) };
+          return { acquired: false as const, waitMs: Math.min(maxWaitMs, Math.max(MIN_WAIT_MS, slot.busyUntil.getTime() - cur)) };
         }
         if (category === "submit" && slot?.nextSubmitAt && slot.nextSubmitAt.getTime() > cur) {
-          return { acquired: false as const, waitMs: Math.min(MAX_WAIT_MS, Math.max(10, slot.nextSubmitAt.getTime() - cur)) };
+          return { acquired: false as const, waitMs: Math.min(maxWaitMs, Math.max(10, slot.nextSubmitAt.getTime() - cur)) };
         }
         const holderId = randomUUID();
         const busyUntil = new Date(cur + leaseMs);
@@ -102,22 +104,25 @@ export function createDbMcpCoordinator(params: {
 
   return {
     async run<T>(category: PacingCategory, work: (lease?: McpSlotLease) => Promise<T>, options?: McpSlotRunOptions<T>): Promise<T> {
+      if (options?.beforeSubmit && !(await options.beforeSubmit()) && options.onCancelled) return options.onCancelled();
       let holderId: string | null = null;
       let lastTouch = now();
       for (;;) {
-        if (options?.beforeSubmit && !(await options.beforeSubmit()) && options.onCancelled) return options.onCancelled();
         const attempt = await tryAcquire(category);
         if ("missingKeySet" in attempt) {
           throw new McpGatewayError("MCP-набор ключей отсутствует в базе", { kind: "mcp_not_connected", failureCode: "provider_misconfigured", isSetupProblem: true });
         }
         if (attempt.acquired) { holderId = attempt.holderId; break; }
-        if (options?.touch && now() - lastTouch >= TOUCH_EVERY_MS) {
+        if ((options?.touch || (options?.beforeSubmit && options?.onCancelled)) && now() - lastTouch >= TOUCH_EVERY_MS) {
           lastTouch = now();
-          await options.touch().catch(() => {});
+          if (options.beforeSubmit && options.onCancelled && !(await options.beforeSubmit())) {
+            return options.onCancelled();
+          }
+          if (options.touch) await options.touch().catch(() => {});
         }
         await sleep(attempt.waitMs);
       }
-      let skipped = false;
+      let skipped = true;
       let renewing = false;
       const timer = renewIntervalMs > 0
         ? setInterval(() => {
@@ -128,7 +133,12 @@ export function createDbMcpCoordinator(params: {
         : null;
       timer?.unref();
       try {
+        if (options?.beforeSubmit && !(await options.beforeSubmit()) && options.onCancelled) {
+          skipped = true;
+          return options.onCancelled();
+        }
         const lease: McpSlotLease = { owns: () => renewLease(holderId!) };
+        skipped = false;
         const result = await work(lease);
         skipped = Boolean(options?.wasSkipped?.(result));
         return result;

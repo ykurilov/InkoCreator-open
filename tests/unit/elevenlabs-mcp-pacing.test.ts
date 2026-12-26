@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { createDbMcpCoordinator } from "@server/providers/elevenlabs-mcp/db-coordinator";
 import { createPacingQueue } from "@server/providers/elevenlabs-mcp/pacing-queue";
 
 // Строгая сериализация запросов на один MCP-набор ключей (maxInFlight = 1) и естественная пауза между submit.
@@ -189,5 +190,130 @@ describe("PacingQueue: строгая очередь с живой паузой"
     expect(afterWork).toBeGreaterThanOrEqual(3);
     await new Promise((r) => setTimeout(r, 45));
     expect(touches).toBe(afterWork);
+  });
+});
+
+describe("DbMcpCoordinator: ожидание слота без лишних записей в БД", () => {
+  function createFakeSlotDb(state: { holderId: string | null; busyUntil: Date | null; nextSubmitAt: Date | null }) {
+    const releases: Array<{ nextSubmitAt?: Date | null }> = [];
+    const tx = {
+      execute: async () => ({ rows: [] }),
+      select: () => ({
+        from: () => ({
+          where: async () => [{ keySetId: "ks-1", holderId: state.holderId, busyUntil: state.busyUntil, nextSubmitAt: state.nextSubmitAt }],
+        }),
+      }),
+      insert: () => ({
+        values: (vals: { holderId: string; busyUntil: Date; nextSubmitAt: Date | null }) => ({
+          onConflictDoUpdate: async ({ set }: { set: { holderId: string; busyUntil: Date } }) => {
+            state.holderId = set.holderId ?? vals.holderId;
+            state.busyUntil = set.busyUntil ?? vals.busyUntil;
+          },
+        }),
+      }),
+      update: () => ({
+        set: (patch: { holderId?: string | null; busyUntil?: Date | null; nextSubmitAt?: Date }) => ({
+          where: () => {
+            if ("holderId" in patch && patch.holderId === null) {
+              releases.push({ nextSubmitAt: patch.nextSubmitAt ?? null });
+              state.holderId = null;
+              state.busyUntil = null;
+              if (patch.nextSubmitAt) state.nextSubmitAt = patch.nextSubmitAt;
+              return Promise.resolve([]);
+            }
+            return { returning: async () => [{ holderId: state.holderId }] };
+          },
+        }),
+      }),
+    };
+    const db = {
+      transaction: async <T>(fn: (t: typeof tx) => Promise<T>) => fn(tx),
+    };
+    return { db: db as never, releases };
+  }
+
+  it("Audit12 Task2: не зовёт beforeSubmit на каждой итерации ожидания и ждёт шагами до 1000 мс", async () => {
+    let virtualNow = 10_000;
+    const state = {
+      holderId: "other-holder" as string | null,
+      busyUntil: new Date(virtualNow + 3_200),
+      nextSubmitAt: null as Date | null,
+    };
+    const { db } = createFakeSlotDb(state);
+    const sleeps: number[] = [];
+    let beforeSubmitCalls = 0;
+
+    const coord = createDbMcpCoordinator({
+      db,
+      keySetId: "ks-1",
+      leaseMs: 10_000,
+      renewIntervalMs: 0,
+      now: () => virtualNow,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        virtualNow += ms;
+      },
+    });
+
+    const result = await coord.run("submit", async () => "done", {
+      submitGapMs: 2_500,
+      beforeSubmit: async () => {
+        beforeSubmitCalls += 1;
+        return true;
+      },
+      onCancelled: () => "cancelled",
+    });
+
+    expect(result).toBe("done");
+    // 3200 мс ожидания при шаге до 1000 мс: [1000, 1000, 1000, 200] — 4 сна вместо ~13
+    expect(sleeps).toEqual([1_000, 1_000, 1_000, 200]);
+    // beforeSubmit вызван только 1 раз до цикла и 1 раз после захвата слота, а не на каждой итерации
+    expect(beforeSubmitCalls).toBe(2);
+  });
+
+  it("Audit12 Task2: при отмене на повторной проверке сразу после захвата слота освобождает его как skipped (без nextSubmitAt)", async () => {
+    let virtualNow = 10_000;
+    const state = {
+      holderId: "other-holder" as string | null,
+      busyUntil: new Date(virtualNow + 1_500),
+      nextSubmitAt: null as Date | null,
+    };
+    const { db, releases } = createFakeSlotDb(state);
+    let beforeSubmitCalls = 0;
+    let workCalled = false;
+
+    const coord = createDbMcpCoordinator({
+      db,
+      keySetId: "ks-1",
+      leaseMs: 10_000,
+      renewIntervalMs: 0,
+      now: () => virtualNow,
+      sleep: async (ms) => {
+        virtualNow += ms;
+      },
+    });
+
+    const result = await coord.run(
+      "submit",
+      async () => {
+        workCalled = true;
+        return "done";
+      },
+      {
+        submitGapMs: 5_000,
+        beforeSubmit: async () => {
+          beforeSubmitCalls += 1;
+          return beforeSubmitCalls === 1;
+        },
+        onCancelled: () => "cancelled",
+      },
+    );
+
+    expect(result).toBe("cancelled");
+    expect(workCalled).toBe(false);
+    expect(beforeSubmitCalls).toBe(2);
+    expect(releases).toEqual([{ nextSubmitAt: null }]);
+    expect(state.holderId).toBeNull();
+    expect(state.nextSubmitAt).toBeNull();
   });
 });

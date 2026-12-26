@@ -66,6 +66,22 @@ test("админ: стартовый набор видео — добавить,
   await expect(row).not.toContainText("Новое");
 });
 
+test("админ без набора MCP видит полный каталог и стартовый набор на /admin/models", async ({ page }) => {
+  await signIn(page, "admin");
+  const me = (await (await page.request.get("/api/auth/me")).json()) as { user: { id: string } };
+  const unbind = await page.request.patch(`/api/admin/users/${me.user.id}`, { data: { keySetId: null } });
+  expect(unbind.status()).toBe(200);
+
+  await page.goto("/admin/models");
+  await expect(starter(page)).toBeVisible();
+  await expect(catalog(page).locator("li").first()).toBeVisible();
+  expect((await starterNames(page)).length).toBeGreaterThan(0);
+
+  await page.getByRole("radio", { name: "Видео" }).click();
+  await expect(starter(page)).toBeVisible();
+  expect(await starterNames(page)).toEqual(expect.arrayContaining(["Kling 4.0", "Seedance 2.5"]));
+});
+
 test("не админ: вкладки «Модели» нет, адрес уводит на главную, запросы отклоняются", async ({ page }) => {
   await signIn(page);
   await page.goto("/settings/admin/models");
@@ -86,4 +102,62 @@ test("телефон: вкладки и обе колонки влезают б�
   const button = catalog(page).getByRole("button", { name: /^Новинка: / }).first();
   const box = (await button.boundingBox())!;
   expect(box.x + box.width).toBeLessThanOrEqual(390);
+});
+
+test("админ: при ответе /api/admin/models без поля catalog (blue/green) экран «Модели» берёт каталог из bootstrap и не зависает", async ({ page }) => {
+  await signIn(page, "admin");
+  await page.route("**/api/admin/models", async (route) => {
+    if (route.request().method() !== "GET") {
+      await route.continue();
+      return;
+    }
+    const response = await route.fetch();
+    const json = (await response.json()) as Record<string, unknown>;
+    delete json.catalog;
+    await route.fulfill({
+      status: response.status(),
+      contentType: "application/json",
+      body: JSON.stringify(json),
+    });
+  });
+
+  await page.goto("/admin/models");
+  await expect(starter(page)).toBeVisible();
+  await expect(catalog(page).locator("li").first()).toBeVisible();
+});
+
+test("админ без набора MCP при ответе /api/admin/models без поля catalog (blue/green) видит все модели и стартовый набор", async ({ page }) => {
+  await signIn(page, "admin");
+  const me = (await (await page.request.get("/api/auth/me")).json()) as { user: { id: string } };
+  const unbind = await page.request.patch(`/api/admin/users/${me.user.id}`, { data: { keySetId: null } });
+  expect(unbind.status()).toBe(200);
+
+  await page.route("**/api/admin/models", async (route) => {
+    if (route.request().method() !== "GET") {
+      await route.continue();
+      return;
+    }
+    const response = await route.fetch();
+    const json = (await response.json()) as Record<string, unknown>;
+    delete json.catalog;
+    await route.fulfill({
+      status: response.status(),
+      contentType: "application/json",
+      body: JSON.stringify(json),
+    });
+  });
+
+  await page.goto("/admin/models");
+  await expect(starter(page)).toBeVisible();
+  expect((await starterNames(page)).length).toBeGreaterThan(0);
+  await expect(catalog(page).locator("li").first()).toBeVisible();
+  expect(await catalog(page).locator("li").count()).toBeGreaterThanOrEqual(30);
+  await expect(catalog(page)).toContainText("GPT Image 2.6 Sunburst");
+  await expect(catalog(page)).toContainText("от ");
+
+  await page.getByRole("radio", { name: "Видео" }).click();
+  await expect(starter(page)).toBeVisible();
+  expect(await starterNames(page)).toEqual(expect.arrayContaining(["Kling 4.0", "Seedance 2.5"]));
+  expect(await catalog(page).locator("li").count()).toBeGreaterThanOrEqual(30);
+  await expect(catalog(page)).toContainText("Seedance 2.5");
 });

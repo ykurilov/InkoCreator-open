@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
   createUserBodySchema,
   debitBodySchema,
@@ -14,22 +14,28 @@ import { createAccount, deleteUserSessions, invalidateViewerUser, requireAdmin, 
 import { withTransaction } from "../db/client.ts";
 import { isForeignKeyViolation } from "../db/violations.ts";
 import * as credits from "../credits/index.ts";
-import { users } from "../db/schema.ts";
+import { mcpTokens, users } from "../db/schema.ts";
 import type { AppDeps, ModuleRoutes } from "../deps.ts";
-import { HttpError, notFound } from "../http/errors.ts";
+import { HttpError, invalid, notFound } from "../http/errors.ts";
 import { readJson } from "../http/read-json.ts";
 import { antidebotVncRoutes } from "./antidebot-vnc.ts";
 import { notifyCatalogChanged } from "./catalog-events.ts";
 import { csvFile, csvResponse, moscowDateTime, moscowDay } from "./csv.ts";
 import { assertAdminRemains } from "./last-admin.ts";
 import { keySetRoutes, lockBindableKeySet } from "./key-sets.ts";
-import { countUsers, findUsers, idParam, lotsByUser, parseUsersFilter, type LotsSummary } from "./users-list.ts";
+import { countUsers, findUsers, idParam, lotsByUser, parseUsersFilter, parseUsersListQuery, type LotsSummary } from "./users-list.ts";
 
-const USERS_CSV_HEADER = ["Почта", "Имя", "Доступ", "Роль", "Баланс, кредиты", "Из них со сроком", "Зарегистрирован", "Последний вход"];
+const USERS_CSV_HEADER = ["Почта", "Имя", "Доступ", "Роль", "Баланс, кредиты", "Из них со сроком", "Зарегистрирован", "Последний вход", "Доступ до"];
 const accessNames: Record<AdminUser["access"], string> = { active: "Активен", invited: "Без пароля", blocked: "Заблокирован" };
-const USERS_LIST_LIMIT = 200;
 const USERS_EXPORT_LIMIT = 100_000;
 const USERS_EXPORT_CHUNK = 5_000;
+
+function csvAccessStatus(user: AdminUser, now: Date): string {
+  if (user.access === "active" && user.accessUntil && new Date(user.accessUntil).getTime() <= now.getTime()) {
+    return "Доступ истёк";
+  }
+  return accessNames[user.access];
+}
 
 type UserRow = typeof users.$inferSelect;
 const keySetGone = () => new HttpError(409, "conflict", "Набор ключей удалён — выберите другой");
@@ -51,6 +57,7 @@ function toAdminUser(row: UserRow, lots: LotsSummary = { burned: 0, expiring: 0,
     priceMarkup: null,
     creditScale: row.creditCurrency ? row.creditScale : null,
     creditCurrency: row.creditCurrency,
+    mcpEnabled: row.mcpEnabled,
   };
 }
 
@@ -63,23 +70,26 @@ export const routes: ModuleRoutes = (app, deps) => {
   app.use("/api/admin/*", requireAdmin(deps));
 
   app.get("/api/admin/users", async (c) => {
-    const filter = parseUsersFilter(c.req.query());
-    const [rows, total] = await Promise.all([findUsers(deps, filter, { limit: USERS_LIST_LIMIT }), countUsers(deps, filter)]);
-    return c.json({ users: await toAdminUsers(deps, rows), total, limit: USERS_LIST_LIMIT } satisfies ListUsersResponse);
+    const { limit, offset, ...filter } = parseUsersListQuery(c.req.query());
+    const [rows, total] = await Promise.all([findUsers(deps, filter, { limit, offset }), countUsers(deps, filter)]);
+    return c.json({ users: await toAdminUsers(deps, rows), total, limit, offset } satisfies ListUsersResponse);
   });
 
   app.get("/api/admin/users.csv", async (c) => {
-    const rows = await findUsers(deps, parseUsersFilter(c.req.query()), { limit: USERS_EXPORT_LIMIT });
+    const now = deps.clock.now();
+    const snapshotDeps = { db: deps.db, clock: { now: () => now } };
+    const rows = await findUsers(snapshotDeps, parseUsersFilter(c.req.query()), { limit: USERS_EXPORT_LIMIT });
     const lines: (string | number | null)[][] = [];
     for (let i = 0; i < rows.length; i += USERS_EXPORT_CHUNK) {
-      for (const u of await toAdminUsers(deps, rows.slice(i, i + USERS_EXPORT_CHUNK))) {
+      for (const u of await toAdminUsers(snapshotDeps, rows.slice(i, i + USERS_EXPORT_CHUNK))) {
         lines.push([
-          u.email, u.name, accessNames[u.access], u.role === "admin" ? "Админ" : "Пользователь",
+          u.email, u.name, csvAccessStatus(u, now), u.role === "admin" ? "Админ" : "Пользователь",
           u.balance, u.expiring.amount, moscowDateTime(new Date(u.createdAt)), moscowDateTime(u.lastSeenAt ? new Date(u.lastSeenAt) : null),
+          moscowDateTime(u.accessUntil ? new Date(u.accessUntil) : null),
         ]);
       }
     }
-    const day = moscowDay(deps.clock.now());
+    const day = moscowDay(now);
     return csvResponse(csvFile(USERS_CSV_HEADER, lines), `users-${day}`, `Пользователи ${day}`);
   });
 
@@ -109,7 +119,7 @@ export const routes: ModuleRoutes = (app, deps) => {
 
   app.patch("/api/admin/users/:id", async (c) => {
     const id = idParam(c);
-    const { access, name, accessUntil, keySetId, priceMarkup, creditScale, creditCurrency } = updateUserBodySchema.parse(await readJson(c));
+    const { access, name, accessUntil, keySetId, priceMarkup, creditScale, creditCurrency, mcpEnabled } = updateUserBodySchema.parse(await readJson(c));
     if (id === c.var.user.id && (access === "blocked" || accessUntil)) throw new HttpError(409, "conflict", "Себе закрыть доступ нельзя");
     const changes = {
       ...(access && { access }),
@@ -119,27 +129,48 @@ export const routes: ModuleRoutes = (app, deps) => {
       ...(creditCurrency !== undefined && { creditCurrency }),
       ...(creditScale !== undefined && { creditScale }),
       ...(priceMarkup !== undefined && { priceMarkup }),
+      ...(mcpEnabled !== undefined && { mcpEnabled }),
     };
-    let updated: UserRow | undefined;
+    let result: { row: UserRow; previousAccessUntil: Date | null } | undefined;
     try {
-      updated = await withTransaction(deps.db, async (tx) => {
+      result = await withTransaction(deps.db, async (tx) => {
         if (keySetId) await lockBindableKeySet(tx, keySetId, id);
         if (access === "blocked" || accessUntil) await assertAdminRemains(tx, id, { access, accessUntil });
-        const [row] = await tx.update(users).set(changes).where(eq(users.id, id)).returning();
+        const [current] = await tx.select().from(users).where(eq(users.id, id)).for("update");
+        if (!current) return undefined;
+        const nextCurrency = creditCurrency !== undefined ? creditCurrency : current.creditCurrency;
+        const nextScale = creditCurrency === null ? null : (creditScale !== undefined ? creditScale : current.creditScale);
+        if (nextCurrency !== null && nextScale === null) {
+          throw invalid([{ path: "creditScale", message: "Укажите курс кредитов" }]);
+        }
+        const finalChanges = creditCurrency === null ? { ...changes, creditScale: null } : changes;
+        const [row] = await tx.update(users).set(finalChanges).where(eq(users.id, id)).returning();
         if (row && access === "blocked") await deleteUserSessions(tx, id);
-        return row;
+        if (row && mcpEnabled === false && current.role !== "admin") {
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('inko_mcp_token'), hashtext(${id}))`);
+          await tx.delete(mcpTokens).where(eq(mcpTokens.userId, id));
+        }
+        return row ? { row, previousAccessUntil: current.accessUntil } : undefined;
       });
     } catch (error) {
       throw isForeignKeyViolation(error) ? keySetGone() : error;
     }
-    if (!updated) throw notFound();
+    if (!result) throw notFound();
+    const { row: updated, previousAccessUntil } = result;
     if (keySetId !== undefined || priceMarkup !== undefined || creditScale !== undefined || creditCurrency !== undefined) notifyCatalogChanged(deps, [id]);
     if (access === "blocked") {
       invalidateViewerUser(deps, id);
       deps.bus.publish(id, { type: "signed-out", data: {} });
     } else if (accessUntil !== undefined) {
       invalidateViewerUser(deps, id);
-      deps.bus.publish(id, { type: "signed-out", data: {} });
+      const accessTightened =
+        accessUntil !== null &&
+        (previousAccessUntil === null ||
+          accessUntil.getTime() < previousAccessUntil.getTime() ||
+          accessUntil.getTime() <= deps.clock.now().getTime());
+      if (accessTightened) {
+        deps.bus.publish(id, { type: "signed-out", data: {} });
+      }
     } else if (access !== undefined) {
       invalidateViewerUser(deps, id);
     }

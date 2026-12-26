@@ -1,9 +1,10 @@
 import { readFileSync } from "node:fs";
 import { chmod } from "node:fs/promises";
 import path from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import sharp from "sharp";
 import { describe, expect, it } from "vitest";
+import { withTransaction } from "@server/db/client";
 import { newId } from "@server/db/ids";
 import { generations, references, results } from "@server/db/schema";
 import type { AppEvent } from "@server/events/types";
@@ -449,5 +450,32 @@ describe("ограничение срока хранения видеофайл�
     expect([409, 422]).toContain(res.status);
     const body = await res.json();
     expect(body.message).toMatch(/видео.*недоступн/i);
+  });
+
+  it("Audit12 Task11: expireOneVideo после удаления файлов ждёт снятия короткой блокировки строки (FOR UPDATE), а не пропускает до завтра", async () => {
+    const t = await setup(14);
+    const locked = await t.readyVideo({ readyDaysAgo: 15, prompt: "временно заблокированное видео" });
+
+    let lockAcquired!: () => void;
+    const lockedReady = new Promise<void>((r) => (lockAcquired = r));
+
+    const holder = withTransaction(t.db, async (tx) => {
+      await tx.execute(sql`SELECT id FROM results WHERE id = ${locked.id} FOR UPDATE`);
+      lockAcquired();
+      // Держим блокировку дольше, чем время удаления файлов и быстрого повтора skipLocked
+      await new Promise((r) => setTimeout(r, 200));
+    });
+
+    await lockedReady;
+    const expiredCount = await expireOldVideos(t.deps);
+    await holder;
+
+    expect(expiredCount).toBe(1);
+    const row = await t.resultRow(locked.id);
+    expect(row!.fileExpiredAt).toBeInstanceOf(Date);
+    expect(row!.originalKey).toBeNull();
+    expect(row!.clipKey).toBeNull();
+    expect(await t.exists(locked.originalKey!)).toBe(false);
+    expect(await t.exists(locked.clipKey!)).toBe(false);
   });
 });

@@ -21,10 +21,40 @@ const NAMES: [RegExp, string][] = [
   [/shadow/i, "Тени"],
 ];
 
+const isDigit = (c: number) => c >= 48 && c <= 57;
+const isSpaceChar = (c: string) => /\s/.test(c);
+
+function stripTrailingIndex(text: string): string {
+  let i = text.length;
+  while (i > 0 && isDigit(text.charCodeAt(i - 1))) i -= 1;
+  if (i === text.length) return text;
+  let j = i;
+  while (j > 0 && isSpaceChar(text[j - 1]!)) j -= 1;
+  return j < i ? text.slice(0, j) : text;
+}
+
+function stripCssImportant(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length < 9 || trimmed.slice(-9).toLowerCase() !== "important") return trimmed;
+  let i = trimmed.length - 9;
+  while (i > 0 && isSpaceChar(trimmed[i - 1]!)) i -= 1;
+  return i > 0 && trimmed[i - 1] === "!" ? trimmed.slice(0, i - 1).trimEnd() : trimmed;
+}
+
+const declarationsOf = (style: string | undefined) =>
+  (style ?? "")
+    .split(";")
+    .map((p) => p.trim())
+    .filter((p) => p.indexOf(":") > 0)
+    .map((p) => {
+      const colon = p.indexOf(":");
+      return { property: p.slice(0, colon).trim().toLowerCase(), value: p.slice(colon + 1), text: p };
+    });
+
 function nameFromId(id: string): string {
   const named = NAMES.find(([pattern]) => pattern.test(id));
   if (named) return named[1];
-  const words = id.replace(/^layer[-_ ]*/i, "").replace(/[-_]+/g, " ").replace(/\s+\d+$/, "").trim();
+  const words = stripTrailingIndex(id.replace(/^layer[-_ ]*/i, "").replace(/[-_]+/g, " ")).trim();
   return words ? words[0]!.toUpperCase() + words.slice(1) : "Слой";
 }
 
@@ -46,7 +76,9 @@ function nameFromLook(el: SvgElement): string {
 const isHidden = (el: SvgElement) =>
   attrOf(el, "display")?.trim() === "none" ||
   attrOf(el, "visibility")?.trim() === "hidden" ||
-  /(^|;)\s*display\s*:\s*none\s*(!\s*important\s*)?(;|$)/i.test(attrOf(el, "style") ?? "");
+  declarationsOf(attrOf(el, "style")).some(
+    ({ property, value }) => property === "display" && stripCssImportant(value).toLowerCase() === "none",
+  );
 
 function container(root: SvgElement): { element: SvgElement; key: string } {
   let element = root;
@@ -98,13 +130,6 @@ const withAttr = (el: SvgElement, name: string, value: string | null): SvgElemen
   return { ...el, attrs: value === null ? rest : [...rest, [name, value]] };
 };
 
-const declarationsOf = (style: string | undefined) =>
-  (style ?? "")
-    .split(";")
-    .map((p) => p.trim())
-    .filter((p) => p.indexOf(":") > 0)
-    .map((p) => ({ property: p.slice(0, p.indexOf(":")).trim().toLowerCase(), text: p }));
-
 function withStyle(el: SvgElement, drop: string[], add: string[]): SvgElement {
   const kept = declarationsOf(attrOf(el, "style")).filter(({ property }) => !drop.includes(property)).map(({ text }) => text);
   const style = [...kept, ...add].join(";");
@@ -121,11 +146,23 @@ const multiply = (m: Matrix, n: Matrix): Matrix => [
 ];
 
 export function transformMatrix(text: string): Matrix | null {
-  const step = /\s*,?\s*(matrix|translate|scale|rotate|skewX|skewY)\s*\(([^()]*)\)\s*/y;
+  const step = /(matrix|translate|scale|rotate|skewX|skewY)\s*\(([^()]*)\)/y;
   let matrix: Matrix = [1, 0, 0, 1, 0, 0];
-  while (step.lastIndex < text.length) {
+  let pos = 0;
+  const skipSpaces = () => {
+    while (pos < text.length && isSpaceChar(text[pos]!)) pos += 1;
+  };
+  while (pos < text.length) {
+    skipSpaces();
+    if (pos >= text.length) break;
+    if (text[pos] === ",") {
+      pos += 1;
+      skipSpaces();
+    }
+    step.lastIndex = pos;
     const found = step.exec(text);
-    if (!found) return text.slice(step.lastIndex).trim() ? null : matrix;
+    if (!found) return null;
+    pos = step.lastIndex;
     const args = found[2]!.trim().split(/[\s,]+/).filter(Boolean).map(Number);
     if (!args.every(Number.isFinite)) return null;
     const [a = 0, b, c] = args;
@@ -153,7 +190,7 @@ const cssNumber = (v: number) => String(Number(v.toFixed(6)) || 0);
 
 function ownCssTransform(el: SvgElement): string {
   const fromStyle = declarationsOf(attrOf(el, "style")).find(({ property }) => property === "transform");
-  if (fromStyle) return fromStyle.text.slice(fromStyle.text.indexOf(":") + 1).replace(/\s*!\s*important\s*$/i, "").trim();
+  if (fromStyle) return stripCssImportant(fromStyle.value);
   const own = attrOf(el, "transform");
   const m = own?.trim() ? transformMatrix(own) : null;
   if (!m || m.every((v, i) => v === [1, 0, 0, 1, 0, 0][i])) return "";

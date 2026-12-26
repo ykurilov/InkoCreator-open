@@ -3,9 +3,11 @@ import path from "node:path";
 import { eq } from "drizzle-orm";
 import sharp from "sharp";
 import { describe, expect, it, vi } from "vitest";
+import { withTransaction } from "@server/db/client";
 import { newId } from "@server/db/ids";
 import { references } from "@server/db/schema";
-import { assertUploadsNotFullBeforeParse, UploadsFullError } from "@server/references/room";
+import { assertUploadsNotFullBeforeParse, lockUserUploads, UploadsFullError } from "@server/references/room";
+import { removeUploaded } from "@server/references/uploaded";
 import { REFERENCE_LIMITS, VIDEO_REFERENCE_LIMITS } from "@shared/limits";
 import { referenceSchema } from "@shared/api/references";
 import { createTestApp, testConfig } from "../helpers/app";
@@ -91,10 +93,62 @@ describe("предел объёма загрузок", () => {
     referenceSchema.parse(await ok.json());
   });
 
-  it("убранные из окна загрузки тоже занимают место: их файлы остаются на сервере", async () => {
+  it("Audit13 Task6: убранные из загруженных (removedAt) освобождают квоту и не блокируют новые загрузки", async () => {
     const t = await setup(1_000_000);
     await t.seed(1_000_000, { removedAt: new Date() });
-    expect((await t.upload(await png("#c53"))).status).toBe(413);
+    await expect(assertUploadsNotFullBeforeParse(t.deps, t.me.user.id, 100_000)).resolves.toBeUndefined();
+    const res = await t.upload(await png("#c53"));
+    expect(res.status).toBe(201);
+    referenceSchema.parse(await res.json());
+  });
+
+  it("Audit13 Task6: восстановление удалённой загрузки проверяет квоту (413 uploads_full при нехватке места, 200 если помещается)", async () => {
+    const t = await setup(1_000_000);
+    const removedA = await t.seed(600_000, { removedAt: new Date() });
+    const removedB = await t.seed(500_000, { removedAt: new Date() });
+    await t.seed(500_000);
+
+    // 500k активно + 600k восстанавливаем = 1.1M > 1M → 413 uploads_full, removedAt остаётся
+    const refused = await t.app.request("/api/references/restore", jsonRequest(t.me.headers, { ids: [removedA] }));
+    expect(refused.status).toBe(413);
+    expect((await refused.json()).error).toBe("uploads_full");
+    const [rowA] = await t.db.select().from(references).where(eq(references.id, removedA));
+    expect(rowA!.removedAt).not.toBeNull();
+
+    // 500k активно + 500k восстанавливаем = 1.0M <= 1M → 200, восстановлена
+    const ok = await t.app.request("/api/references/restore", jsonRequest(t.me.headers, { ids: [removedB] }));
+    expect(ok.status).toBe(200);
+    expect((await ok.json()).restored).toEqual([removedB]);
+    const [rowB] = await t.db.select().from(references).where(eq(references.id, removedB));
+    expect(rowB!.removedAt).toBeNull();
+  });
+
+  it("Audit13 Task6: повторная загрузка удалённого дубликата по contentHash проверяет квоту перед снятием removedAt", async () => {
+    const t = await setup(1_000_000);
+    const picture = await png("#c54");
+    const first = await t.upload(picture);
+    expect(first.status).toBe(201);
+    const ref = referenceSchema.parse(await first.json());
+
+    // Удаляем файл из «Загруженных»
+    const rm = await t.app.request("/api/references/remove", jsonRequest(t.me.headers, { ids: [ref.id] }));
+    expect(rm.status).toBe(200);
+
+    // Заполняем квоту так, чтобы возврат удалённого файла не поместился
+    const fillerId = await t.seed(1_000_000 - (ref.bytes ?? 0) + 1);
+    const refused = await t.upload(picture);
+    expect(refused.status).toBe(413);
+    expect((await refused.json()).error).toBe("uploads_full");
+    const [stillRemoved] = await t.db.select().from(references).where(eq(references.id, ref.id));
+    expect(stillRemoved!.removedAt).not.toBeNull();
+
+    // Освобождаем место и повторяем загрузку того же файла → восстанавливается с 200
+    await t.app.request("/api/references/remove", jsonRequest(t.me.headers, { ids: [fillerId] }));
+    const restored = await t.upload(picture);
+    expect(restored.status).toBe(200);
+    expect(referenceSchema.parse(await restored.json()).id).toBe(ref.id);
+    const [activeAgain] = await t.db.select().from(references).where(eq(references.id, ref.id));
+    expect(activeAgain!.removedAt).toBeNull();
   });
 
   it("тот же файл повторно при полном месте — прежний референс, без отказа", async () => {
@@ -215,5 +269,78 @@ describe("предел объёма загрузок", () => {
     await expect(assertUploadsNotFullBeforeParse(t.deps, t.me.user.id, thirtyMb)).resolves.toBeUndefined();
     // Сверх общего лимита multipart всё равно отсекается сразу.
     await expect(assertUploadsNotFullBeforeParse(t.deps, t.me.user.id, maxMultipart + 1)).rejects.toBeInstanceOf(UploadsFullError);
+  });
+
+  it("Audit14B: две одновременные одинаковые загрузки у границы квоты не дают ложный 413 и не оставляют лишних файлов", async () => {
+    const t = await setup(1_000_000);
+    const picture = await png("#778899");
+    const webpSize = (await sharp(picture).webp({ quality: 90 }).toBuffer()).length;
+    // Свободного места ровно на одну копию: вторая вставка сверх неё не влезет, но это дубликат.
+    await t.seed(1_000_000 - webpSize);
+
+    const [r1, r2] = await Promise.all([t.upload(picture), t.upload(picture)]);
+    const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 201]);
+
+    const ref1 = referenceSchema.parse(await r1.json());
+    const ref2 = referenceSchema.parse(await r2.json());
+    expect(ref1.id).toBe(ref2.id);
+
+    // В БД одна новая строка (+1 seed) и на диске только файлы одной загрузки (основной + превью).
+    expect(await t.rows()).toHaveLength(2);
+    expect(t.files()).toHaveLength(2);
+  });
+
+  it("Audit14B: removeUploaded берёт lockUserUploads и при гонке с restoreUploaded не допускает превышения квоты", async () => {
+    const t = await setup(100_000);
+    const idA = await t.seed(60_000);
+    const idC = await t.seed(40_000);
+    const idB = await t.seed(40_000, { removedAt: new Date() });
+
+    // 1. Детерминированная проверка: removeUploaded обязан ждать lockUserUploads,
+    // иначе он успевает скрыть A в середине транзакции restoreUploaded([A, B]).
+    let lockAcquired!: () => void;
+    let releaseLock!: () => void;
+    const lockAcquiredPromise = new Promise<void>((r) => { lockAcquired = r; });
+    const lockGate = new Promise<void>((r) => { releaseLock = r; });
+
+    const holder = withTransaction(t.db, async (tx) => {
+      await lockUserUploads(tx, t.me.user.id);
+      lockAcquired();
+      await lockGate;
+    });
+    await lockAcquiredPromise;
+
+    let removeFinished = false;
+    const removePromise = removeUploaded(t.deps, t.me.user.id, [idA]).finally(() => {
+      removeFinished = true;
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 60));
+      expect(removeFinished).toBe(false);
+    } finally {
+      releaseLock();
+      await holder;
+    }
+    const removedIds = await removePromise;
+    expect(removedIds).toEqual([idA]);
+
+    // 2. Смешанная гонка remove([A]) vs restore([A, B]) при активных A=60k, C=40k и скрытом B=40k:
+    // при любом порядке выполнения активный объём не должен превысить 100k.
+    await t.db.update(references).set({ removedAt: null }).where(eq(references.id, idA));
+    const [rmRes, restRes] = await Promise.all([
+      t.app.request("/api/references/remove", jsonRequest(t.me.headers, { ids: [idA] })),
+      t.app.request("/api/references/restore", jsonRequest(t.me.headers, { ids: [idA, idB] })),
+    ]);
+    expect(rmRes.status).toBe(200);
+    expect([200, 413]).toContain(restRes.status);
+
+    const allRows = await t.rows();
+    const activeBytes = allRows
+      .filter((r) => r.source === "upload" && r.removedAt === null)
+      .reduce((sum, r) => sum + (r.bytes ?? 0), 0);
+    expect(activeBytes).toBeLessThanOrEqual(100_000);
+    // idC остался активным
+    expect(allRows.find((r) => r.id === idC)!.removedAt).toBeNull();
   });
 });

@@ -37,6 +37,10 @@ type Entry = {
   adapters: Partial<Record<ProviderName, GenerationProvider>>;
 };
 
+export function isMcpStatusReady(mcpLastStatus?: string | null): boolean {
+  return mcpLastStatus === "connected" || mcpLastStatus === null || mcpLastStatus === undefined;
+}
+
 export function accessOf(
   secrets: KeySetSecrets,
   settings: ServiceSettings,
@@ -45,7 +49,7 @@ export function accessOf(
 ): ProviderAccess {
   if (!secrets.enabled || secrets.archived) return {};
   if (fake) return { fake: true, elevenlabs: { prices: settings.elevenlabsPrices } };
-  const mcpReady = Boolean(secrets.elevenlabsMcpUrl && secrets.elevenlabsMcpToken) && mcpLastStatus !== "pending";
+  const mcpReady = Boolean(secrets.elevenlabsMcpUrl && secrets.elevenlabsMcpToken) && isMcpStatusReady(mcpLastStatus);
   return mcpReady ? { elevenlabs: { prices: settings.elevenlabsPrices } } : {};
 }
 

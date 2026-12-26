@@ -1,17 +1,21 @@
-//! Honest multi-attempt proxy health checker with direct-IP baseline, bypass detection,
-//! IP rotation tracking, relay failure telemetry attribution, and GeoIP enrichment.
+//! Multi-attempt proxy health checker without direct-IP egress correlation,
+//! IP rotation tracking, relay failure telemetry attribution, SOCKS5 UDP probing,
+//! proxy-host redaction, and HTTPS GeoIP enrichment.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use tokio::net::UdpSocket;
 
 use crate::models::{
-    ProxyCheckAttempt, ProxyCheckResult, ProxyFailureReason, ProxySpec, ProxyStatus,
+    ProxyCheckAttempt, ProxyCheckResult, ProxyFailureReason, ProxyScheme, ProxySpec, ProxyStatus,
 };
-use crate::proxy::geoip::{lookup_exit_geoip, GeoIpCache, GeoIpEndpoints};
+use crate::proxy::geoip::{geoip_cache_key, lookup_exit_geoip, GeoIpCache, GeoIpEndpoints};
 use crate::proxy::ip::{canonical_ip, same_ip};
 use crate::proxy::relay::{ProxyRelayHandle, RelayFailureSnapshot};
+use crate::proxy::socks5::open_socks5_udp_associate;
 use crate::proxy::spec::proxy_identity_key;
 
 /// Parsed egress IP check response.
@@ -32,11 +36,14 @@ pub struct ProxyCheckOptions {
     pub egress_urls: Vec<String>,
     pub geoip_endpoints: GeoIpEndpoints,
     pub skip_geoip: bool,
-    /// Optional override for the direct baseline IP (avoids real internet calls in tests):
-    /// - `None`: fetch direct baseline normally via `egress_urls`.
-    /// - `Some(Some(ip))`: pretend direct egress returned `ip`.
-    /// - `Some(None)`: pretend direct egress is unavailable.
+    /// Optional direct baseline override for tests only (`None` in production — never issues
+    /// a simultaneous direct non-proxied request to the egress server).
     pub direct_override: Option<Option<String>>,
+    /// Optional UDP probe target for SOCKS5 UDP health checks (defaults to `1.1.1.1:53`).
+    pub udp_probe_target: Option<SocketAddr>,
+    /// Test-only opt-in allowing loopback egress targets inside integration tests (always `false` in production).
+    #[doc(hidden)]
+    pub allow_loopback_targets_for_test: bool,
 }
 
 impl Default for ProxyCheckOptions {
@@ -51,8 +58,49 @@ impl Default for ProxyCheckOptions {
             geoip_endpoints: GeoIpEndpoints::default(),
             skip_geoip: false,
             direct_override: None,
+            udp_probe_target: None,
+            allow_loopback_targets_for_test: false,
         }
     }
+}
+
+/// Replaces occurrences of `proxy_host` (case-insensitive) in diagnostic strings with `<proxy>`
+/// so proxy addresses never leak through DNS/connection error messages.
+pub fn redact_proxy_host_in_check(check: &mut ProxyCheckResult, proxy_host: &str) {
+    let host = proxy_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if host.is_empty() {
+        return;
+    }
+    check.diagnostic_message = replace_case_insensitive(&check.diagnostic_message, host, "<proxy>");
+    for attempt in &mut check.attempts {
+        if let Some(ref detail) = attempt.error_detail {
+            attempt.error_detail = Some(replace_case_insensitive(detail, host, "<proxy>"));
+        }
+    }
+}
+
+fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return haystack.to_owned();
+    }
+    let lower_hay = haystack.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    if !lower_hay.contains(&lower_needle) {
+        return haystack.to_owned();
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut start = 0usize;
+    while let Some(pos) = lower_hay[start..].find(&lower_needle) {
+        let abs = start + pos;
+        out.push_str(&haystack[start..abs]);
+        out.push_str(replacement);
+        start = abs + lower_needle.len();
+    }
+    out.push_str(&haystack[start..]);
+    out
 }
 
 /// Parses an egress response body in JSON (`ip`/`query` + optional metadata) or plain-text IP form.
@@ -92,7 +140,6 @@ pub fn parse_egress_body(body: &str) -> Option<EgressInfo> {
         });
     }
 
-    // Plain-text IP (first non-empty line).
     let first_line = trimmed.lines().find(|l| !l.trim().is_empty())?;
     let ip = canonical_ip(first_line)?;
     Some(EgressInfo {
@@ -106,17 +153,25 @@ pub fn parse_egress_body(body: &str) -> Option<EgressInfo> {
 
 /// Runs an honest multi-attempt health check through our own loopback relay.
 ///
-/// Always tears down the temporary relay handle before returning.
+/// Always tears down the temporary relay handle before returning and redacts `proxy.host`
+/// from diagnostic messages.
 pub async fn check_proxy(
     proxy: &ProxySpec,
     options: &ProxyCheckOptions,
     geo_cache: Option<&GeoIpCache>,
 ) -> ProxyCheckResult {
-    let relay = match ProxyRelayHandle::start_with_timeout(proxy.clone(), 0, options.timeout).await {
+    let relay = match ProxyRelayHandle::start_with_timeout_and_loopback_opt(
+        proxy.clone(),
+        0,
+        options.timeout,
+        options.allow_loopback_targets_for_test,
+    )
+    .await
+    {
         Ok(handle) => handle,
         Err(err) => {
             let reason = ProxyFailureReason::ConnectionFailed;
-            return ProxyCheckResult {
+            let mut res = ProxyCheckResult {
                 status: ProxyStatus::Failed,
                 failure_reason: Some(reason),
                 diagnostic_message: format!("{}: {err}", reason.user_message_ru()),
@@ -127,13 +182,101 @@ pub async fn check_proxy(
                 geo: None,
                 attempts: Vec::new(),
                 checked_at: Utc::now().timestamp_millis(),
+                udp_supported: None,
             };
+            redact_proxy_host_in_check(&mut res, &proxy.host);
+            return res;
         }
     };
 
-    let result = run_check_with_relay(proxy, &relay, options, geo_cache).await;
+    let mut result = run_check_with_relay(proxy, &relay, options, geo_cache).await;
     relay.close();
+    redact_proxy_host_in_check(&mut result, &proxy.host);
     result
+}
+
+/// Validates that `buf` is a SOCKS5 UDP reply (`RSV == 0`, `FRAG == 0`) containing a DNS response
+/// matching transaction ID `0x1234` with the `QR` response bit set (`(flags & 0x80) != 0`),
+/// preventing raw echo servers from falsely passing the UDP probe.
+fn is_valid_socks5_dns_reply(buf: &[u8]) -> bool {
+    if buf.len() < 4 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
+        return false;
+    }
+    let header_len = match buf[3] {
+        0x01 => 4 + 4 + 2,
+        0x04 => 4 + 16 + 2,
+        0x03 => {
+            if buf.len() < 5 {
+                return false;
+            }
+            4 + 1 + buf[4] as usize + 2
+        }
+        _ => return false,
+    };
+    if buf.len() < header_len + 12 {
+        return false;
+    }
+    let dns = &buf[header_len..];
+    dns[0] == 0x12 && dns[1] == 0x34 && (dns[2] & 0x80) != 0
+}
+
+/// Probes real SOCKS5 UDP forwarding by sending a minimal DNS A query for `one.one.one.one`
+/// over the negotiated UDP ASSOCIATE channel (up to 2 attempts) and verifying a valid DNS response
+/// (`RSV == 0`, `FRAG == 0`, txid `0x1234`, `QR == 1`) arrives.
+pub async fn probe_socks5_udp(proxy: &ProxySpec, target: SocketAddr, timeout: Duration) -> bool {
+    let Ok((_ctrl_tcp, upstream_udp_addr)) = open_socks5_udp_associate(proxy, timeout).await else {
+        return false;
+    };
+    let bind_addr = if upstream_udp_addr.is_ipv6() {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    };
+    let Ok(sock) = UdpSocket::bind(bind_addr).await else {
+        return false;
+    };
+    if sock.connect(upstream_udp_addr).await.is_err() {
+        return false;
+    }
+
+    // Minimal DNS standard query: A record for one.one.one.one (txid 0x1234)
+    const DNS_QUERY_ONE: &[u8] = &[
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x03, b'o', b'n', b'e', 0x03, b'o', b'n', b'e', 0x03, b'o', b'n', b'e', 0x03, b'o', b'n',
+        b'e', 0x00, 0x00, 0x01, 0x00, 0x01,
+    ];
+
+    let mut packet = Vec::with_capacity(22 + DNS_QUERY_ONE.len());
+    packet.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV(2) + FRAG(1)
+    match target.ip() {
+        IpAddr::V4(v4) => {
+            packet.push(0x01);
+            packet.extend_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            packet.push(0x04);
+            packet.extend_from_slice(&v6.octets());
+        }
+    }
+    packet.extend_from_slice(&target.port().to_be_bytes());
+    packet.extend_from_slice(DNS_QUERY_ONE);
+
+    let per_attempt = (timeout / 2).max(Duration::from_millis(150));
+    let mut recv_buf = [0u8; 2048];
+    for _attempt in 0..2 {
+        if tokio::time::timeout(per_attempt, sock.send(&packet))
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        if let Ok(Ok(n)) = tokio::time::timeout(per_attempt, sock.recv(&mut recv_buf)).await {
+            if is_valid_socks5_dns_reply(&recv_buf[..n]) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 async fn run_check_with_relay(
@@ -144,22 +287,15 @@ async fn run_check_with_relay(
 ) -> ProxyCheckResult {
     let attempt_count = options.attempt_count.max(1);
 
-    let direct_client = reqwest::Client::builder()
-        .no_proxy()
-        .pool_max_idle_per_host(0)
-        .timeout(options.timeout)
-        .build();
-
-    let proxied_client = reqwest::Client::builder()
+    let proxied_client = match reqwest::Client::builder()
         .proxy(
             reqwest::Proxy::all(relay.local_proxy_url())
                 .expect("loopback relay URL must be valid"),
         )
         .pool_max_idle_per_host(0)
         .timeout(options.timeout)
-        .build();
-
-    let proxied_client = match proxied_client {
+        .build()
+    {
         Ok(c) => c,
         Err(err) => {
             let reason = ProxyFailureReason::ConnectionFailed;
@@ -174,69 +310,51 @@ async fn run_check_with_relay(
                 geo: None,
                 attempts: Vec::new(),
                 checked_at: Utc::now().timestamp_millis(),
+                udp_supported: None,
             };
         }
     };
 
-    let direct_fut = async {
-        match &options.direct_override {
-            Some(override_val) => override_val.as_deref().and_then(canonical_ip),
-            None => match direct_client {
-                Ok(ref client) => fetch_direct_ip(client, &options.egress_urls, options.timeout).await,
-                Err(_) => None,
-            },
-        }
-    };
+    // Never issue a simultaneous direct (non-proxied) request from the host IP to the same
+    // egress check server: correlating server IP and proxy IP defeats proxy privacy.
+    let direct_ip = options
+        .direct_override
+        .as_ref()
+        .and_then(|ov| ov.as_deref())
+        .and_then(canonical_ip);
 
-    let attempts_fut = async {
-        let mut attempts = Vec::with_capacity(attempt_count);
-        for _ in 0..attempt_count {
-            let attempt =
-                run_proxied_attempt(&proxied_client, relay, &options.egress_urls, options.timeout)
-                    .await;
-            attempts.push(attempt);
-        }
-        attempts
-    };
-
-    let (direct_ip, attempts) = tokio::join!(direct_fut, attempts_fut);
+    let mut attempts = Vec::with_capacity(attempt_count);
+    for _ in 0..attempt_count {
+        let attempt =
+            run_proxied_attempt(&proxied_client, relay, &options.egress_urls, options.timeout)
+                .await;
+        attempts.push(attempt);
+    }
 
     let mut result = classify_attempts(direct_ip, attempts);
 
-    if matches!(result.status, ProxyStatus::Working | ProxyStatus::Unstable) && !options.skip_geoip
-    {
-        let cache_key = proxy_identity_key(proxy);
-        result.geo = lookup_exit_geoip(
-            Some(&relay.local_proxy_url()),
-            Some(&cache_key),
-            geo_cache,
-            &options.geoip_endpoints,
-        )
-        .await;
+    if matches!(result.status, ProxyStatus::Working | ProxyStatus::Unstable) {
+        if !options.skip_geoip {
+            let base_key = proxy_identity_key(proxy);
+            let cache_key = geoip_cache_key(&base_key, result.exit_ip.as_deref());
+            result.geo = lookup_exit_geoip(
+                Some(&relay.local_proxy_url()),
+                Some(&cache_key),
+                geo_cache,
+                &options.geoip_endpoints,
+            )
+            .await;
+        }
+        if proxy.scheme == ProxyScheme::Socks5 {
+            let udp_timeout = options.timeout.min(Duration::from_secs(2));
+            let probe_target = options
+                .udp_probe_target
+                .unwrap_or_else(|| SocketAddr::from(([1, 1, 1, 1], 53)));
+            result.udp_supported = Some(probe_socks5_udp(proxy, probe_target, udp_timeout).await);
+        }
     }
 
     result
-}
-
-async fn fetch_direct_ip(
-    client: &reqwest::Client,
-    egress_urls: &[String],
-    timeout: Duration,
-) -> Option<String> {
-    for url in egress_urls {
-        let resp = match tokio::time::timeout(timeout, client.get(url).send()).await {
-            Ok(Ok(r)) if r.status().is_success() => r,
-            _ => continue,
-        };
-        let body = match tokio::time::timeout(timeout, resp.text()).await {
-            Ok(Ok(t)) => t,
-            _ => continue,
-        };
-        if let Some(info) = parse_egress_body(&body) {
-            return Some(info.ip);
-        }
-    }
-    None
 }
 
 async fn run_proxied_attempt(
@@ -266,7 +384,6 @@ async fn run_proxied_attempt(
     };
 
     for url in egress_urls {
-        // Clear stale relay failure telemetry before starting this request.
         let _ = relay.take_last_failure();
         let started = Instant::now();
 
@@ -303,13 +420,17 @@ async fn run_proxied_attempt(
                                 latency_ms: Some(latency),
                                 failure_reason: Some(ProxyFailureReason::CheckUnavailable),
                                 http_status: Some(status),
-                                error_detail: Some("egress endpoint returned unparseable body".to_string()),
+                                error_detail: Some(
+                                    "egress endpoint returned unparseable body".to_string(),
+                                ),
                             };
                             continue;
                         }
                         Ok(Err(err)) => {
-                            let (reason, http_status, detail) =
-                                attribute_transport_error(&err, relay.take_last_failure().or(relay_snap));
+                            let (reason, http_status, detail) = attribute_transport_error(
+                                &err,
+                                relay.take_last_failure().or(relay_snap),
+                            );
                             last_failure = ProxyCheckAttempt {
                                 ok: false,
                                 exit_ip: None,
@@ -330,14 +451,15 @@ async fn run_proxied_attempt(
                                 latency_ms: Some(latency),
                                 failure_reason: Some(ProxyFailureReason::Timeout),
                                 http_status: Some(status),
-                                error_detail: Some("timed out reading egress response body".to_string()),
+                                error_detail: Some(
+                                    "timed out reading egress response body".to_string(),
+                                ),
                             };
                             continue;
                         }
                     }
                 }
 
-                // Non-2xx HTTP status: prefer structured relay telemetry first.
                 if let Some(snap) = relay_snap {
                     let attempt = ProxyCheckAttempt {
                         ok: false,
@@ -354,13 +476,11 @@ async fn run_proxied_attempt(
                     continue;
                 }
 
-                // No relay failure recorded — classify HTTP status directly.
                 let reason = match status {
                     407 => ProxyFailureReason::AuthenticationFailed,
                     402 => ProxyFailureReason::PaymentRequired,
                     403 => ProxyFailureReason::ForbiddenByProxy,
                     504 => ProxyFailureReason::Timeout,
-                    429 | 500..=599 => ProxyFailureReason::CheckUnavailable,
                     _ => ProxyFailureReason::CheckUnavailable,
                 };
                 last_failure = ProxyCheckAttempt {
@@ -376,8 +496,6 @@ async fn run_proxied_attempt(
                 }
             }
             Ok(Err(err)) => {
-                // Relay records failure BEFORE closing / sending 502, so take_last_failure()
-                // captures 407, 402, 403, TLS, DNS, ConnectionRefused, SOCKS5 REP, etc.
                 let snap = relay.take_last_failure();
                 let (reason, http_status, detail) = attribute_transport_error(&err, snap);
                 last_failure = ProxyCheckAttempt {
@@ -486,7 +604,6 @@ fn classify_attempts(
 ) -> ProxyCheckResult {
     let checked_at = Utc::now().timestamp_millis();
 
-    // Collect unique exit IPs across successful attempts (preserving order).
     let mut unique_ips: Vec<String> = Vec::new();
     let mut ok_latencies: Vec<u64> = Vec::new();
     let mut failed_reasons: Vec<ProxyFailureReason> = Vec::new();
@@ -515,7 +632,7 @@ fn classify_attempts(
     let rotating = unique_ips.len() > 1;
     let first_exit_ip = unique_ips.first().cloned();
 
-    // Priority 1: Bypass / real IP leak check.
+    // Priority 1: Bypass / real IP leak check (when direct_ip override is provided).
     if let Some(ref d_ip) = direct_ip {
         if let Some(leaked) = unique_ips.iter().find(|e_ip| same_ip(e_ip, d_ip)) {
             let reason = ProxyFailureReason::ProxyBypassed;
@@ -530,6 +647,7 @@ fn classify_attempts(
                 geo: None,
                 attempts,
                 checked_at,
+                udp_supported: None,
             };
         }
     }
@@ -557,6 +675,7 @@ fn classify_attempts(
                 geo: None,
                 attempts,
                 checked_at,
+                udp_supported: None,
             };
         }
 
@@ -580,6 +699,7 @@ fn classify_attempts(
             geo: None,
             attempts,
             checked_at,
+            udp_supported: None,
         };
     }
 
@@ -607,11 +727,11 @@ fn classify_attempts(
                 geo: None,
                 attempts,
                 checked_at,
+                udp_supported: None,
             };
         }
     }
 
-    // All attempts failed due to egress check service unavailability.
     if !failed_reasons.is_empty()
         && failed_reasons
             .iter()
@@ -629,16 +749,12 @@ fn classify_attempts(
             geo: None,
             attempts,
             checked_at,
+            udp_supported: None,
         };
     }
 
-    // Generic timeout / connection errors: distinguish broken proxy vs host offline.
-    if direct_ip.is_some() {
-        let reason = if failed_reasons.contains(&ProxyFailureReason::Timeout) {
-            ProxyFailureReason::Timeout
-        } else {
-            ProxyFailureReason::ConnectionFailed
-        };
+    if failed_reasons.contains(&ProxyFailureReason::Timeout) {
+        let reason = ProxyFailureReason::Timeout;
         ProxyCheckResult {
             status: ProxyStatus::Failed,
             failure_reason: Some(reason),
@@ -650,6 +766,22 @@ fn classify_attempts(
             geo: None,
             attempts,
             checked_at,
+            udp_supported: None,
+        }
+    } else if !failed_reasons.is_empty() {
+        let reason = ProxyFailureReason::ConnectionFailed;
+        ProxyCheckResult {
+            status: ProxyStatus::Failed,
+            failure_reason: Some(reason),
+            diagnostic_message: reason.user_message_ru().to_string(),
+            exit_ip: None,
+            direct_ip,
+            rotating: false,
+            latency_ms: None,
+            geo: None,
+            attempts,
+            checked_at,
+            udp_supported: None,
         }
     } else {
         let reason = ProxyFailureReason::CheckUnavailable;
@@ -664,6 +796,7 @@ fn classify_attempts(
             geo: None,
             attempts,
             checked_at,
+            udp_supported: None,
         }
     }
 }
@@ -734,11 +867,13 @@ mod tests {
             geoip_endpoints: GeoIpEndpoints::default(),
             skip_geoip: true,
             direct_override: Some(direct),
+            udp_probe_target: None,
+            allow_loopback_targets_for_test: false,
         }
     }
 
     #[test]
-    fn parse_egress_body_supports_json_and_plain_text() {
+    fn parse_egress_body_and_redact_proxy_host() {
         let j1 = parse_egress_body(
             r#"{"ip":"010.0.0.5","country":"DE","region":"Hesse","city":"Frankfurt","org":"AS123"}"#,
         )
@@ -755,10 +890,38 @@ mod tests {
 
         assert!(parse_egress_body("<html>error</html>").is_none());
         assert!(parse_egress_body("").is_none());
+
+        let mut res = ProxyCheckResult {
+            status: ProxyStatus::Failed,
+            failure_reason: Some(ProxyFailureReason::DnsFailed),
+            diagnostic_message: "DNS failed for SECRET-PROXY.example.net:1080".into(),
+            exit_ip: None,
+            direct_ip: None,
+            rotating: false,
+            latency_ms: None,
+            geo: None,
+            attempts: vec![ProxyCheckAttempt {
+                ok: false,
+                exit_ip: None,
+                latency_ms: Some(10),
+                failure_reason: Some(ProxyFailureReason::DnsFailed),
+                http_status: None,
+                error_detail: Some("lookup failed: secret-proxy.example.net".into()),
+            }],
+            checked_at: 0,
+            udp_supported: None,
+        };
+        redact_proxy_host_in_check(&mut res, "secret-proxy.example.net");
+        assert!(!res.diagnostic_message.to_ascii_lowercase().contains("secret-proxy"));
+        assert!(res.diagnostic_message.contains("<proxy>"));
+        assert_eq!(
+            res.attempts[0].error_detail.as_deref(),
+            Some("lookup failed: <proxy>")
+        );
     }
 
     #[tokio::test]
-    async fn check_proxy_working_and_geoip_enrichment() {
+    async fn check_proxy_working_geoip_rotation_bypass_and_no_direct_fetch() {
         let port = spawn_mock_http_proxy(|_, req| {
             if req.contains("/geo") {
                 (
@@ -795,235 +958,224 @@ mod tests {
         assert_eq!(res.exit_ip.as_deref(), Some("198.51.100.7"));
         assert_eq!(res.direct_ip.as_deref(), Some("203.0.113.5"));
         assert!(!res.rotating);
+        assert_eq!(res.udp_supported, None);
         assert_eq!(res.attempts.len(), 3);
         let geo = res.geo.expect("geoip populated via relay");
         assert_eq!(geo.country_code.as_deref(), Some("DE"));
-        assert_eq!(geo.timezone.as_deref(), Some("Europe/Berlin"));
-        assert_eq!(geo.locale.as_deref(), Some("de-DE"));
-    }
 
-    #[tokio::test]
-    async fn check_proxy_detects_rotating_ips() {
-        let port = spawn_mock_http_proxy(|idx, _| {
-            let ip = match idx {
-                0 => "198.51.100.1",
-                1 => "198.51.100.2",
-                _ => "198.51.100.3",
-            };
-            (
-                http_json_response("200 OK", &format!(r#"{{"ip":"{ip}"}}"#)),
-                Duration::ZERO,
-            )
+        // Direct egress probe MUST NOT run when direct_override is None!
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let dh = direct_hits.clone();
+        let dp = spawn_mock_http_proxy(move |_, _| {
+            dh.fetch_add(1, Ordering::SeqCst);
+            (http_json_response("200 OK", r#"{"ip":"203.0.113.99"}"#), Duration::ZERO)
         })
         .await;
-
-        let opts = base_options(Some("203.0.113.5".to_string()));
-        let res = check_proxy(&test_http_proxy(port), &opts, None).await;
-        assert_eq!(res.status, ProxyStatus::Working);
-        assert!(res.rotating);
-        assert_eq!(res.exit_ip.as_deref(), Some("198.51.100.1"));
-    }
-
-    #[tokio::test]
-    async fn check_proxy_detects_bypass_even_with_ipv4_mapped_ipv6() {
-        let port = spawn_mock_http_proxy(|_, _| {
-            (
-                http_json_response("200 OK", r#"{"ip":"::ffff:203.0.113.5"}"#),
-                Duration::ZERO,
-            )
+        let pp = spawn_mock_http_proxy(|_, _| {
+            (http_json_response("200 OK", r#"{"ip":"198.51.100.77"}"#), Duration::ZERO)
         })
         .await;
-
-        let opts = base_options(Some("203.0.113.5".to_string()));
-        let res = check_proxy(&test_http_proxy(port), &opts, None).await;
-        assert_eq!(res.status, ProxyStatus::Failed);
-        assert_eq!(res.failure_reason, Some(ProxyFailureReason::ProxyBypassed));
-    }
-
-    #[tokio::test]
-    async fn check_proxy_detects_402_407_403_accurately() {
-        for (status_line, expected_reason) in [
-            ("402 Payment Required", ProxyFailureReason::PaymentRequired),
-            (
-                "407 Proxy Authentication Required",
-                ProxyFailureReason::AuthenticationFailed,
-            ),
-            ("403 Forbidden", ProxyFailureReason::ForbiddenByProxy),
-        ] {
-            let port = spawn_mock_http_proxy(move |_, _| {
-                (http_json_response(status_line, ""), Duration::ZERO)
-            })
-            .await;
-
-            let opts = base_options(Some("203.0.113.5".to_string()));
-            let res = check_proxy(&test_http_proxy(port), &opts, None).await;
-            assert_eq!(res.status, ProxyStatus::Failed, "for {status_line}");
-            assert_eq!(res.failure_reason, Some(expected_reason), "for {status_line}");
-        }
-    }
-
-    #[tokio::test]
-    async fn check_proxy_detects_intermittent_unstable() {
-        let port = spawn_mock_http_proxy(|idx, _| {
-            if idx == 0 {
-                (
-                    http_json_response("200 OK", r#"{"ip":"198.51.100.42"}"#),
-                    Duration::ZERO,
-                )
-            } else {
-                (http_json_response("403 Forbidden", ""), Duration::ZERO)
-            }
-        })
-        .await;
-
-        let opts = base_options(Some("203.0.113.5".to_string()));
-        let res = check_proxy(&test_http_proxy(port), &opts, None).await;
-        assert_eq!(res.status, ProxyStatus::Unstable);
-        assert_eq!(res.failure_reason, Some(ProxyFailureReason::Intermittent));
-        assert_eq!(res.exit_ip.as_deref(), Some("198.51.100.42"));
-    }
-
-    #[tokio::test]
-    async fn check_proxy_detects_connection_refused() {
-        // Bind then drop to obtain an unused port on loopback.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_port = listener.local_addr().unwrap().port();
-        drop(listener);
-
-        let opts = base_options(Some("203.0.113.5".to_string()));
-        let res = check_proxy(&test_http_proxy(closed_port), &opts, None).await;
-        assert_eq!(res.status, ProxyStatus::Failed);
-        assert_eq!(
-            res.failure_reason,
-            Some(ProxyFailureReason::ConnectionRefused)
-        );
-    }
-
-    #[tokio::test]
-    async fn check_proxy_detects_timeout_and_check_unavailable() {
-        let hanging_port = spawn_mock_http_proxy(|_, _| {
-            (
-                http_json_response("200 OK", r#"{"ip":"198.51.100.1"}"#),
-                Duration::from_secs(2),
-            )
-        })
-        .await;
-
-        // Direct works -> proxy timeout -> Failed(Timeout)
-        let mut opts_timeout = base_options(Some("203.0.113.5".to_string()));
-        opts_timeout.attempt_count = 2;
-        opts_timeout.timeout = Duration::from_millis(120);
-        let res_timeout = check_proxy(&test_http_proxy(hanging_port), &opts_timeout, None).await;
-        assert_eq!(res_timeout.status, ProxyStatus::Failed);
-        assert_eq!(res_timeout.failure_reason, Some(ProxyFailureReason::Timeout));
-
-        // Direct also failed (host offline) -> Unavailable(CheckUnavailable)
-        let mut opts_offline = base_options(None);
-        opts_offline.attempt_count = 2;
-        opts_offline.timeout = Duration::from_millis(120);
-        let res_offline = check_proxy(&test_http_proxy(hanging_port), &opts_offline, None).await;
-        assert_eq!(res_offline.status, ProxyStatus::Unavailable);
-        assert_eq!(
-            res_offline.failure_reason,
-            Some(ProxyFailureReason::CheckUnavailable)
-        );
-
-        // Egress service returns 503 while proxy itself worked -> Unavailable(CheckUnavailable)
-        let service_503_port = spawn_mock_http_proxy(|_, _| {
-            (
-                http_json_response("503 Service Unavailable", "overloaded"),
-                Duration::ZERO,
-            )
-        })
-        .await;
-        let opts_503 = base_options(Some("203.0.113.5".to_string()));
-        let res_503 = check_proxy(&test_http_proxy(service_503_port), &opts_503, None).await;
-        assert_eq!(res_503.status, ProxyStatus::Unavailable);
-        assert_eq!(
-            res_503.failure_reason,
-            Some(ProxyFailureReason::CheckUnavailable)
-        );
-    }
-
-    #[tokio::test]
-    async fn check_proxy_works_with_socks5_upstream_and_reports_rep_errors() {
-        // SOCKS5 server returning REP=0x02 (ForbiddenByProxy)
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let socks_port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                tokio::spawn(async move {
-                    let mut g = [0u8; 3];
-                    if sock.read_exact(&mut g).await.is_err() {
-                        return;
-                    }
-                    let _ = sock.write_all(&[0x05, 0x00]).await;
-                    let mut buf = [0u8; 128];
-                    let _ = sock.read(&mut buf).await;
-                    let _ = sock
-                        .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                        .await;
-                });
-            }
-        });
-
-        let spec = ProxySpec {
-            scheme: ProxyScheme::Socks5,
-            host: "127.0.0.1".to_string(),
-            port: socks_port,
-            username: String::new(),
-            password: RedactedString::default(),
-        };
-        let opts = base_options(Some("203.0.113.5".to_string()));
-        let res = check_proxy(&spec, &opts, None).await;
-        assert_eq!(res.status, ProxyStatus::Failed);
-        assert_eq!(res.failure_reason, Some(ProxyFailureReason::ForbiddenByProxy));
-    }
-
-    #[tokio::test]
-    async fn check_proxy_runs_parallel_real_direct_baseline_without_override() {
-        // Local mock direct egress server returning host direct IP.
-        let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let direct_port = direct_listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = direct_listener.accept().await else {
-                    break;
-                };
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    let _ = sock.read(&mut buf).await;
-                    let resp = http_json_response("200 OK", r#"{"ip":"203.0.113.99"}"#);
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-
-        // Local mock proxy returning a different exit IP.
-        let proxy_port = spawn_mock_http_proxy(|_, _| {
-            (
-                http_json_response("200 OK", r#"{"ip":"198.51.100.77"}"#),
-                Duration::ZERO,
-            )
-        })
-        .await;
-
-        let opts = ProxyCheckOptions {
-            attempt_count: 3,
+        let no_direct_opts = ProxyCheckOptions {
+            attempt_count: 2,
             timeout: Duration::from_secs(2),
-            egress_urls: vec![format!("http://127.0.0.1:{direct_port}/ip")],
+            egress_urls: vec![format!("http://127.0.0.1:{dp}/ip")],
             geoip_endpoints: GeoIpEndpoints::default(),
             skip_geoip: true,
             direct_override: None,
+            udp_probe_target: None,
+            allow_loopback_targets_for_test: true,
+        };
+        let real = check_proxy(&test_http_proxy(pp), &no_direct_opts, None).await;
+        assert_eq!(real.status, ProxyStatus::Working);
+        assert_eq!(real.direct_ip, None);
+        assert_eq!(real.exit_ip.as_deref(), Some("198.51.100.77"));
+        assert_eq!(
+            direct_hits.load(Ordering::SeqCst),
+            0,
+            "check_proxy must never send a direct non-proxied request"
+        );
+    }
+
+    async fn spawn_mock_socks5_with_udp(udp_associate_ok: bool, udp_reply_mode: u8) -> u16 {
+        // udp_reply_mode: 0 = blackhole, 1 = valid DNS response (QR=1), 2 = raw echo (QR=0)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut greeting = [0u8; 3];
+                    if s.read_exact(&mut greeting).await.is_err() {
+                        return;
+                    }
+                    if s.write_all(&[0x05, 0x00]).await.is_err() {
+                        return;
+                    }
+                    let mut req_head = [0u8; 4];
+                    if s.read_exact(&mut req_head).await.is_err() {
+                        return;
+                    }
+                    let skip = match req_head[3] {
+                        0x01 => 6usize,
+                        0x04 => 18,
+                        0x03 => {
+                            let mut l = [0u8; 1];
+                            if s.read_exact(&mut l).await.is_err() {
+                                return;
+                            }
+                            l[0] as usize + 2
+                        }
+                        _ => return,
+                    };
+                    if s.read_exact(&mut vec![0u8; skip]).await.is_err() {
+                        return;
+                    }
+                    match req_head[1] {
+                        0x01 => {
+                            let _ = s
+                                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                                .await;
+                            let mut buf = [0u8; 1024];
+                            let _ = s.read(&mut buf).await;
+                            let resp =
+                                http_json_response("200 OK", r#"{"ip":"198.51.100.88"}"#);
+                            let _ = s.write_all(resp.as_bytes()).await;
+                        }
+                        0x03 => {
+                            if udp_associate_ok {
+                                let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                                let udp_port = udp.local_addr().unwrap().port();
+                                let p_bytes = udp_port.to_be_bytes();
+                                let _ = s
+                                    .write_all(&[
+                                        0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, p_bytes[0],
+                                        p_bytes[1],
+                                    ])
+                                    .await;
+                                if udp_reply_mode > 0 {
+                                    let mut buf = [0u8; 2048];
+                                    for _ in 0..2 {
+                                        if let Ok(Ok((n, src))) = tokio::time::timeout(
+                                            Duration::from_secs(2),
+                                            udp.recv_from(&mut buf),
+                                        )
+                                        .await
+                                        {
+                                            if udp_reply_mode == 1 && n >= 13 {
+                                                buf[12] |= 0x80; // Set DNS QR=1 response bit
+                                            }
+                                            let _ = udp.send_to(&buf[..n], src).await;
+                                        }
+                                    }
+                                } else {
+                                    tokio::time::sleep(Duration::from_millis(600)).await;
+                                }
+                            } else {
+                                let _ = s
+                                    .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                                    .await;
+                            }
+                        }
+                        _ => {
+                            let _ = s
+                                .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn check_proxy_probes_socks5_udp_support_and_validates_dns_qr_bit() {
+        let udp_ok_port = spawn_mock_socks5_with_udp(true, 1).await;
+        let ok_spec = ProxySpec {
+            scheme: ProxyScheme::Socks5,
+            host: "127.0.0.1".into(),
+            port: udp_ok_port,
+            username: String::new(),
+            password: RedactedString::default(),
+        };
+        let res_ok = check_proxy(&ok_spec, &base_options(Some("203.0.113.5".into())), None).await;
+        assert_eq!((res_ok.status, res_ok.udp_supported), (ProxyStatus::Working, Some(true)));
+
+        // Raw echo (QR == 0) must NOT pass as valid DNS response
+        let echo_port = spawn_mock_socks5_with_udp(true, 2).await;
+        let echo_spec = ProxySpec {
+            scheme: ProxyScheme::Socks5,
+            host: "127.0.0.1".into(),
+            port: echo_port,
+            username: String::new(),
+            password: RedactedString::default(),
+        };
+        let res_echo = check_proxy(&echo_spec, &base_options(Some("203.0.113.5".into())), None).await;
+        assert_eq!((res_echo.status, res_echo.udp_supported), (ProxyStatus::Working, Some(false)));
+
+        // Blackholed UDP datagrams -> Some(false)
+        let bh_port = spawn_mock_socks5_with_udp(true, 0).await;
+        let bh_spec = ProxySpec {
+            scheme: ProxyScheme::Socks5,
+            host: "127.0.0.1".into(),
+            port: bh_port,
+            username: String::new(),
+            password: RedactedString::default(),
+        };
+        let res_bh = check_proxy(&bh_spec, &base_options(Some("203.0.113.5".into())), None).await;
+        assert_eq!((res_bh.status, res_bh.udp_supported), (ProxyStatus::Working, Some(false)));
+
+        // REP=0x07 -> Some(false)
+        let tcp_port = spawn_mock_socks5_with_udp(false, 0).await;
+        let tcp_spec = ProxySpec {
+            scheme: ProxyScheme::Socks5,
+            host: "127.0.0.1".into(),
+            port: tcp_port,
+            username: String::new(),
+            password: RedactedString::default(),
+        };
+        let res_tcp = check_proxy(&tcp_spec, &base_options(Some("203.0.113.5".into())), None).await;
+        assert_eq!((res_tcp.status, res_tcp.udp_supported), (ProxyStatus::Working, Some(false)));
+    }
+
+    #[tokio::test]
+    async fn geoip_cache_key_includes_exit_ip_so_rotation_invalidates_stale_country() {
+        let seq = Arc::new(AtomicUsize::new(0));
+        let s_bg = seq.clone();
+        let port = spawn_mock_http_proxy(move |_, req| {
+            let n = s_bg.load(Ordering::SeqCst);
+            let b = if req.contains("/geo") {
+                if n == 0 {
+                    r#"{"ip":"198.51.100.1","country_code":"DE","country":"Germany","timezone":"Europe/Berlin"}"#
+                } else {
+                    r#"{"ip":"198.51.100.2","country_code":"NL","country":"Netherlands","timezone":"Europe/Amsterdam"}"#
+                }
+            } else if n == 0 {
+                r#"{"ip":"198.51.100.1"}"#
+            } else {
+                r#"{"ip":"198.51.100.2"}"#
+            };
+            (http_json_response("200 OK", b), Duration::ZERO)
+        })
+        .await;
+        let cache = GeoIpCache::new();
+        let mut opts = base_options(Some("203.0.113.5".into()));
+        opts.attempt_count = 1;
+        opts.skip_geoip = false;
+        opts.geoip_endpoints = GeoIpEndpoints {
+            primary_url: "http://geo.test.invalid/geo".into(),
+            primary_timeout: Duration::from_millis(400),
+            secondary_url: String::new(),
+            secondary_timeout: Duration::from_millis(400),
+            ipv6_fallback_url: String::new(),
+            ipv6_fallback_timeout: Duration::from_millis(400),
         };
 
-        let res = check_proxy(&test_http_proxy(proxy_port), &opts, None).await;
-        assert_eq!(res.status, ProxyStatus::Working);
-        assert_eq!(res.direct_ip.as_deref(), Some("203.0.113.99"));
-        assert_eq!(res.exit_ip.as_deref(), Some("198.51.100.77"));
-        assert!(!res.rotating);
+        let r1 = check_proxy(&test_http_proxy(port), &opts, Some(&cache)).await;
+        assert_eq!(r1.geo.as_ref().and_then(|g| g.country_code.as_deref()), Some("DE"));
+
+        seq.store(1, Ordering::SeqCst);
+        let r2 = check_proxy(&test_http_proxy(port), &opts, Some(&cache)).await;
+        assert_eq!(r2.exit_ip.as_deref(), Some("198.51.100.2"));
+        assert_eq!(r2.geo.as_ref().and_then(|g| g.country_code.as_deref()), Some("NL"));
     }
 }

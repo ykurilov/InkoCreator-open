@@ -1,7 +1,7 @@
 import { and, asc, count, desc, eq, gt, ilike, inArray, isNotNull, isNull, lte, or, sql, type SQL } from "drizzle-orm";
 import type { Context } from "hono";
 import { z } from "zod";
-import { usersFilterSchema, type UserSort } from "@shared/api/admin-reports";
+import { usersFilterSchema, usersListQuerySchema, type UserSort } from "@shared/api/admin-reports";
 import { likeContains } from "../db/like.ts";
 import { creditLots, users } from "../db/schema.ts";
 import type { AppDeps } from "../deps.ts";
@@ -62,7 +62,7 @@ function orderOf(sort: UserSort, now: Date): SQL[] {
   const newest = [desc(users.createdAt), desc(users.id)];
   if (sort === "created_asc") return [asc(users.createdAt), asc(users.id)];
   if (sort === "seen_desc") return [sql`${users.lastSeenAt} desc nulls last`, ...newest];
-  if (sort === "email_asc") return [asc(users.email)];
+  if (sort === "email_asc") return [asc(users.email), asc(users.id)];
   if (sort === "balance_desc") return [sql`${shownBalanceSql(now)} desc`, ...newest];
   if (sort === "balance_asc") return [sql`${shownBalanceSql(now)} asc`, desc(users.id)];
   return newest;
@@ -70,6 +70,9 @@ function orderOf(sort: UserSort, now: Date): SQL[] {
 
 export const parseUsersFilter = (query: Record<string, string>): Filter =>
   usersFilterSchema.parse(Object.fromEntries(Object.entries(query).filter(([, v]) => v !== "")));
+
+export const parseUsersListQuery = (query: Record<string, string>) =>
+  usersListQuerySchema.parse(Object.fromEntries(Object.entries(query).filter(([, v]) => v !== "")));
 
 export async function findUsers(deps: Pick<AppDeps, "db" | "clock">, filter: Filter, page: { limit: number; offset?: number }): Promise<UserRow[]> {
   const now = deps.clock.now();

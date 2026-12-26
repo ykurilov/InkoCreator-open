@@ -11,8 +11,8 @@ import type { McpCrossProcessCoordinator, McpSlotLease } from "./db-coordinator.
 import {
   buildCreateAssetUploadArgs, buildFinalizeAssetUploadArgs, buildGenerationsToolArgs, buildImageModelParameters,
   buildImageToolArgs, buildStatusToolArgs, buildUploadToolArgs, buildVideoModelParameters, buildVideoToolArgs,
-  expectsUploadedAsset, hasLiveAssetUpload, hasLiveFlowProtocol, hasModelParameters, imageReferencePortOf,
-  neutralClientMessage, parseCreateAssetUploadResult, parseFlowStepResult, parseGenerationsToolResult,
+  expectsUploadedAsset, formatFlowOnlyTaskId, hasLiveAssetUpload, hasLiveFlowProtocol, hasModelParameters, imageReferencePortOf,
+  neutralClientMessage, parseCreateAssetUploadResult, parseFlowStepResult, parseFlowTaskId, parseGenerationsToolResult,
   parseStatusToolResult, parseSubmitToolResult, parseUploadToolResult, promptForMcpTask, resolveMcpTools,
   taskHasReferencesOrFrames, videoReferencePortsOf, type ParsedFlowStepResult, type ParsedSubmitResult, type ResolvedMcpTools,
 } from "./mapping.ts";
@@ -139,12 +139,17 @@ export function createElevenLabsMcpProvider(config: McpClientConfig, options: El
     return { kind: "rejected", code: err.code, message: err.message };
   }
 
-  function finalizeParsedSubmit(parsed: ParsedSubmitResult, taskKind: "image" | "video"): SubmitOutcome {
+  function finalizeParsedSubmit(
+    parsed: ParsedSubmitResult,
+    taskKind: "image" | "video",
+    onActualProviderCredits?: SubmitOptions["onActualProviderCredits"],
+  ): SubmitOutcome {
     if (parsed.kind === "retry_later") return parsed;
     if (parsed.kind === "rejected") {
       if (parsed.isSetupProblem) logSetupProblem(parsed.adminDetail ?? "Ошибка настройки аккаунта ElevenLabs при запуске через MCP", { kind: "tool_setup_problem", failureCode: parsed.code });
       return { kind: "rejected", code: parsed.code, message: parsed.message };
     }
+    if (parsed.actualProviderCredits !== undefined) onActualProviderCredits?.(parsed.actualProviderCredits);
     rememberCapped(kinds, 5_000, parsed.externalId, taskKind);
     if (parsed.immediateEvent) {
       rememberCapped(pendingSyncResults, 1_000, parsed.externalId, parsed.immediateEvent);
@@ -246,9 +251,17 @@ export function createElevenLabsMcpProvider(config: McpClientConfig, options: El
     if (submitOptions?.beforeSubmit && !(await submitOptions.beforeSubmit())) return { kind: "cancelled" };
     if (lease && !(await lease.owns())) return { kind: "retry_later", afterMs: DEFAULT_POLL_RETRY_MS };
 
+    const preliminaryId = formatFlowOnlyTaskId(flowId);
+    try {
+      await submitOptions?.onExternalId?.(preliminaryId);
+    } catch (error) {
+      return preRunOutcome(error);
+    }
+    rememberCapped(kinds, 5_000, preliminaryId, taskKind);
+
     markGenerateCalled();
     const runRes = await client.callTool(tools.runFlowNodes!.name, { flow_id: flowId, node_ids: [targetNodeId], generations_count: 1 }, { allowSessionRetry: false });
-    return finalizeParsedSubmit(parseSubmitToolResult(runRes, task, flowId), taskKind);
+    return finalizeParsedSubmit(parseSubmitToolResult(runRes, task, flowId), taskKind, submitOptions?.onActualProviderCredits);
   }
 
   async function maybeUploadImageRefs(task: ImageTask | VideoTask, tool: McpTool, uploadAssetTool: McpTool | null, touch?: () => Promise<void>) {
@@ -301,7 +314,7 @@ export function createElevenLabsMcpProvider(config: McpClientConfig, options: El
         if (submitOptions?.beforeSubmit && !(await submitOptions.beforeSubmit())) return { kind: "cancelled" };
         if (lease && !(await lease.owns())) return { kind: "retry_later", afterMs: DEFAULT_POLL_RETRY_MS };
         markGenerateCalled();
-        return finalizeParsedSubmit(parseSubmitToolResult(await client.callTool(targetTool.name, built.args, { allowSessionRetry: false }), task), built.kind);
+        return finalizeParsedSubmit(parseSubmitToolResult(await client.callTool(targetTool.name, built.args, { allowSessionRetry: false }), task), built.kind, submitOptions?.onActualProviderCredits);
       } catch (error) {
         if (!calledGenerate) return preRunOutcome(error);
         if (error instanceof MediaUploadError) {
@@ -340,7 +353,12 @@ export function createElevenLabsMcpProvider(config: McpClientConfig, options: El
     return pacingQueue.run("submit", runWithCoordinator, { ...(submitOptions?.touch ? { touch: submitOptions.touch } : {}), wasSkipped });
   }
 
-  async function pollOne(id: string, hintKind?: "image" | "video", readSyncEvent?: PollOptions["readSyncEvent"]): Promise<ProviderEvent> {
+  async function pollOne(
+    id: string,
+    hintKind?: "image" | "video",
+    readSyncEvent?: PollOptions["readSyncEvent"],
+    onActualProviderCredits?: PollOptions["onActualProviderCredits"],
+  ): Promise<ProviderEvent> {
     const syncEvent = pendingSyncResults.get(id);
     if (syncEvent) return syncEvent;
     if (id.startsWith("mcp-sync:")) {
@@ -361,13 +379,27 @@ export function createElevenLabsMcpProvider(config: McpClientConfig, options: El
       if (again) return again;
       try {
         const tools = await resolvedTools();
-        if (!tools.getStatus) { logSetupProblem("В списке инструментов ElevenLabs MCP отсутствует инструмент проверки статуса генерации", { kind: "missing_status_tool" }); throw new ProviderPollError(NEUTRAL_SERVICE_DOWN, SETUP_POLL_RETRY_MS, true); }
+        const flowRef = parseFlowTaskId(id);
         const kind = hintKind ?? kinds.get(id);
-        let parsed = parseStatusToolResult(await client.callTool(tools.getStatus.name, buildStatusToolArgs(id, tools.getStatus, kind)), id, kind);
-        if (parsed.needsGenerations && tools.getGenerations) {
-          const genRes = await client.callTool(tools.getGenerations.name, buildGenerationsToolArgs(parsed.needsGenerations.flowId, parsed.needsGenerations.generationIds, tools.getGenerations));
-          parsed = parseGenerationsToolResult(genRes, id, kind, parsed.actualProviderCredits);
+        const statusRequired = Array.isArray(tools.getStatus?.inputSchema?.required) ? tools.getStatus.inputSchema.required : [];
+        const statusNeedsSessions = statusRequired.includes("session_ids") || statusRequired.includes("sessionIds");
+        let parsed: ReturnType<typeof parseStatusToolResult>;
+
+        if (flowRef && !flowRef.sessionId && tools.getGenerations && (!tools.getStatus || statusNeedsSessions)) {
+          const genRes = await client.callTool(tools.getGenerations.name, buildGenerationsToolArgs(flowRef.flowId, [], tools.getGenerations));
+          parsed = parseGenerationsToolResult(genRes, id, kind);
+        } else {
+          if (!tools.getStatus) { logSetupProblem("В списке инструментов ElevenLabs MCP отсутствует инструмент проверки статуса генерации", { kind: "missing_status_tool" }); throw new ProviderPollError(NEUTRAL_SERVICE_DOWN, SETUP_POLL_RETRY_MS, true); }
+          parsed = parseStatusToolResult(await client.callTool(tools.getStatus.name, buildStatusToolArgs(id, tools.getStatus, kind)), id, kind);
+          if (parsed.needsGenerations && tools.getGenerations) {
+            const genRes = await client.callTool(tools.getGenerations.name, buildGenerationsToolArgs(parsed.needsGenerations.flowId, parsed.needsGenerations.generationIds, tools.getGenerations));
+            parsed = parseGenerationsToolResult(genRes, id, kind, parsed.actualProviderCredits);
+          } else if (flowRef && !flowRef.sessionId && !parsed.rateLimitedMs && !parsed.isSetupProblem && (!parsed.event || parsed.event.kind === "unknown_task") && tools.getGenerations) {
+            const genRes = await client.callTool(tools.getGenerations.name, buildGenerationsToolArgs(flowRef.flowId, [], tools.getGenerations));
+            parsed = parseGenerationsToolResult(genRes, id, kind, parsed.actualProviderCredits);
+          }
         }
+        if (parsed.actualProviderCredits !== undefined) onActualProviderCredits?.(id, parsed.actualProviderCredits);
         if (parsed.isSetupProblem) logSetupProblem(parsed.adminDetail ?? "Ошибка настройки аккаунта ElevenLabs при опросе статуса", { kind: "poll_setup_problem", taskId: id });
         if (parsed.rateLimitedMs !== undefined) throw new ProviderPollError(NEUTRAL_SERVICE_DOWN, parsed.rateLimitedMs, true);
         if (!parsed.event) throw new ProviderPollError(NEUTRAL_SERVICE_DOWN, parsed.isSetupProblem ? SETUP_POLL_RETRY_MS : DEFAULT_POLL_RETRY_MS, Boolean(parsed.isSetupProblem));
@@ -389,16 +421,27 @@ export function createElevenLabsMcpProvider(config: McpClientConfig, options: El
 
   async function poll(taskIds: string[], pollOptions?: PollOptions): Promise<ProviderEvent[]> {
     const events: ProviderEvent[] = [];
-    let firstError: ProviderPollError | undefined, maxRetryAfterMs: number | undefined;
+    let firstError: ProviderPollError | undefined, abortError: ProviderPollError | undefined, groupRetryAfterMs: number | undefined;
     for (const id of taskIds) {
-      try { events.push(await pollOne(id, pollOptions?.kinds?.get(id), pollOptions?.readSyncEvent)); } catch (error) {
+      let event: ProviderEvent;
+      try {
+        event = await pollOne(id, pollOptions?.kinds?.get(id), pollOptions?.readSyncEvent, pollOptions?.onActualProviderCredits);
+      } catch (error) {
         const pollErr = error instanceof ProviderPollError ? error : new ProviderPollError(NEUTRAL_SERVICE_DOWN, DEFAULT_POLL_RETRY_MS);
         firstError ??= pollErr;
-        maxRetryAfterMs = maxRetryAfterMs === undefined ? pollErr.retryAfterMs : Math.max(maxRetryAfterMs, pollErr.retryAfterMs);
-        if (pollErr.abortBatch) break;
+        if (pollErr.abortBatch) {
+          abortError = pollErr;
+          groupRetryAfterMs = groupRetryAfterMs === undefined ? pollErr.retryAfterMs : Math.max(groupRetryAfterMs, pollErr.retryAfterMs);
+          break;
+        }
+        pollOptions?.onTaskError?.(id, pollErr.retryAfterMs);
+        continue;
       }
+      events.push(event);
+      await pollOptions?.onEvent?.(event);
     }
-    if (events.length) { if (maxRetryAfterMs !== undefined) pollOptions?.onBackoff?.(maxRetryAfterMs); return events; }
+    if (events.length) { if (groupRetryAfterMs !== undefined) pollOptions?.onBackoff?.(groupRetryAfterMs); return events; }
+    if (abortError) throw abortError;
     if (firstError) throw firstError;
     return events;
   }

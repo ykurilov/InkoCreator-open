@@ -32,7 +32,7 @@ const useBalance = () =>
 export function expiringNote(expiring: ExpiringCreditsDto | undefined, scale: CreditDisplay = {}): string | null {
   if (!expiring || expiring.amount <= 0 || !expiring.expiresAt) return null;
   const date = new Date(expiring.expiresAt).toLocaleDateString("ru-RU", { day: "numeric", month: "long" });
-  return `Из них со сроком ${formatCredits(expiring.amount, scale)}, сгорят ${date}`;
+  return `Из них со сроком ${formatCredits(expiring.amount, scale)}, ближайшее сгорание ${date}`;
 }
 
 const balanceLabel = (balance: number, note: string | null, scale: CreditDisplay) =>

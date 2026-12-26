@@ -56,7 +56,7 @@ export async function setTaskStatus(
     .update(providerTasks)
     .set({
       status: patch.status,
-      ...(patch.externalId ? { externalId: patch.externalId } : {}),
+      ...(patch.externalId !== undefined ? { externalId: patch.externalId } : {}),
       ...(patch.errorCode ? { errorCode: patch.errorCode } : {}),
       ...(patch.idempotencyKey ? { idempotencyKey: patch.idempotencyKey } : {}),
       ...(patch.status === "completed" || patch.status === "failed" ? { completedAt: deps.clock.now() } : {}),

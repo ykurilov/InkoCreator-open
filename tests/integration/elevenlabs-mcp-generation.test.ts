@@ -1668,4 +1668,446 @@ describe("ElevenLabs MCP: полный цикл генерации через ke
     expect(ownedBeforeExpiry).toBe(true);
     expect(ownedAfterExpiry).toBe(false);
   });
+
+  it("Audit12 Task1: при обрыве ответа на creative_run_flow_nodes внешний flow_id уже сохранён в provider_tasks и verifySubmitting восстанавливает готовую картинку", async () => {
+    const db = testDb.current.db;
+    const FLOW_TOOLS = [
+      { name: "creative_create_asset_upload", inputSchema: { type: "object", properties: { name: { type: "string" }, mime_type: { type: "string" }, file_size: { type: "integer" } } } },
+      { name: "creative_finalize_asset_upload", inputSchema: { type: "object", properties: { asset_id: { type: "string" } } } },
+      { name: "creative_create_flow", inputSchema: { type: "object", properties: {} } },
+      { name: "creative_add_flow_asset_node", inputSchema: { type: "object", properties: { flow_id: { type: "string" }, modality: { type: "string" }, content_asset_id: { type: "string" } } } },
+      { name: "creative_add_flow_node", inputSchema: { type: "object", properties: { flow_id: { type: "string" }, node_type: { type: "string" }, model_id: { type: "string" }, prompt: { type: "string" }, model_parameters: { type: "object" } } } },
+      { name: "creative_connect_flow_nodes", inputSchema: { type: "object", properties: { flow_id: { type: "string" }, edges: { type: "array" } } } },
+      { name: "creative_run_flow_nodes", inputSchema: { type: "object", properties: { flow_id: { type: "string" }, node_ids: { type: "array" }, generations_count: { type: "integer" } } } },
+      { name: "creative_get_flow_run_status", inputSchema: { type: "object", properties: { flow_id: { type: "string" }, session_ids: { type: "array" } }, required: ["flow_id", "session_ids"] } },
+      { name: "creative_get_generations", inputSchema: { type: "object", properties: { flow_id: { type: "string" }, generation_ids: { type: "array" } }, required: ["flow_id", "generation_ids"] } },
+    ];
+
+    const seenGenCalls: Array<Record<string, unknown>> = [];
+    const fake = await startFakeAntidebotServer({
+      mcpHandler: async (_profile, body) => {
+        const rpc = (body ?? {}) as { id?: number; method?: string; params?: Record<string, unknown> };
+        if (rpc.method === "initialize") {
+          return { httpStatus: 200, headers: { "mcp-session-id": "sess-flow-uncertain" }, body: { jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-03-26" } } };
+        }
+        if (rpc.method === "notifications/initialized") return { httpStatus: 202, body: null };
+        if (rpc.method === "tools/list") return { httpStatus: 200, body: { jsonrpc: "2.0", id: rpc.id, result: { tools: FLOW_TOOLS } } };
+        if (rpc.method === "tools/call") {
+          const name = String(rpc.params?.name ?? "");
+          const args = (rpc.params?.arguments ?? {}) as Record<string, unknown>;
+          const ok = (payload: unknown) => ({ httpStatus: 200, body: { jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: JSON.stringify(payload) }] } } });
+          if (name === "creative_create_asset_upload") return ok({ asset_id: "ast_u1", upload_url: "https://elevenlabsusercontent.com/uploads/ast_u1?sig=ok" });
+          if (name === "creative_finalize_asset_upload") return ok({ asset_id: "ast_u1", status: "ready" });
+          if (name === "creative_create_flow") return ok({ flow_id: "fl_uncertain_55" });
+          if (name === "creative_add_flow_asset_node") return ok({ node_id: "node_a1" });
+          if (name === "creative_add_flow_node") return ok({ node_id: "node_g1" });
+          if (name === "creative_connect_flow_nodes") return ok({ ok: true });
+          if (name === "creative_run_flow_nodes") {
+            // Имитируем 502/обрыв ответа после того, как ElevenLabs мог принять запуск flow
+            return { httpStatus: 502, body: { error: "bad_gateway" } };
+          }
+          if (name === "creative_get_generations") {
+            seenGenCalls.push(args);
+            // Строгая валидация схемы: обязательный generation_ids (массив) должен присутствовать!
+            if (!Array.isArray(args.generation_ids)) {
+              return {
+                httpStatus: 200,
+                body: { jsonrpc: "2.0", id: rpc.id, result: { isError: true, content: [{ type: "text", text: "Missing required parameter: generation_ids" }] } },
+              };
+            }
+            return ok({
+              generations: [
+                {
+                  generation_id: "gen_u55",
+                  status: "completed",
+                  full_res_url: "https://storage.googleapis.com/fake-el-results/u55.webp",
+                  mime_type: "image/webp",
+                },
+              ],
+            });
+          }
+        }
+        return { httpStatus: 200, body: { jsonrpc: "2.0", id: rpc.id, result: {} } };
+      },
+      fetchMediaHandler: () => ({ httpStatus: 200, contentType: "image/webp", body: SAMPLE_IMAGE_BYTES }),
+      uploadMediaHandler: () => ({ httpStatus: 200, body: { ok: true, status: 200 } }),
+    });
+    cleanups.push(() => fake.close());
+
+    const profileId = "prof_flow_uncertain";
+    const gatewayToken = "adb_mcp_flow_uncertain_tok";
+    fake.profiles.set(profileId, {
+      id: profileId,
+      name: "Flow Uncertain",
+      proxy: "http://user:pass@203.0.113.59:8080",
+      platform_os: "linux",
+      keep_open: false,
+      running: false,
+      openedUrls: [],
+      proxyStatus: "ok",
+      proxyExitIp: "203.0.113.59",
+      proxyCountry: "DE",
+      mcpStatus: "connected",
+      mcpUrl: "https://api.elevenlabs.io/v1/mcp",
+      accessTokenExpiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      hasRefreshToken: true,
+      gatewayToken,
+      lastError: null,
+      pendingExpiresAt: null,
+    });
+
+    const config = testConfig({
+      databaseUrl: testDb.current.url,
+      imageProvider: "elevenlabs",
+      antidebot: {
+        baseUrl: fake.baseUrl,
+        apiToken: fake.masterToken,
+        mcpUrl: "https://api.elevenlabs.io/v1/mcp",
+        oauthClientId: "https://vscode.dev/oauth/client-metadata.json",
+      },
+    });
+    const cipher = cipherOf(config);
+    const keySetId = crypto.randomUUID();
+    await db.insert(keySets).values({
+      id: keySetId,
+      name: "MCP Flow Uncertain",
+      enabled: true,
+      elevenlabsMode: "mcp",
+      elevenlabsMcpProfileId: profileId,
+      elevenlabsMcpUrl: `${fake.baseUrl}/api/profiles/${profileId}/mcp`,
+      elevenlabsMcpToken: sealMcpToken(cipher, keySetId, gatewayToken),
+      elevenlabsMcpLastStatus: "connected",
+    });
+
+    const clock = createManualClock(new Date("2026-12-22T10:00:00Z"));
+    const timers = createManualTimers(clock);
+    const keySetsReg = createKeySetRegistry({
+      config,
+      db,
+      mcpOptions: { submitGapMinMs: 0, submitGapMaxMs: 0, pollGapMinMs: 0, pollGapMaxMs: 0, minPollIntervalMs: 100 },
+    });
+    const { app, deps } = createTestApp(db, { config, clock, keySets: keySetsReg });
+    const session = await loginAs(db, { balance: 10_000, keySetId });
+
+    // Загружаем референс, чтобы генерация пошла через flow-протокол
+    const form = new FormData();
+    form.append("file", new File([new Uint8Array(SAMPLE_LARGE_IMAGE_BYTES)], "ref.webp", { type: "image/webp" }));
+    const upRes = await app.request("/api/references", { method: "POST", headers: session.headers, body: form });
+    expect([200, 201]).toContain(upRes.status);
+    const ref = referenceSchema.parse(await upRes.json());
+
+    const settings = await loadServiceSettings(db);
+    const catalog = providerCatalog({ elevenlabs: { prices: settings.elevenlabsPrices } });
+    const expectedPrice = priceOf({ model: "seedream-5.5", resolution: "1K", aspect: "1:1", referenceCount: 1 }, 1, catalog.priceTable);
+
+    const launchRes = await app.request(
+      "/api/generations",
+      jsonRequest(session.headers, {
+        prompt: "стилизованный портрет",
+        modelId: "seedream-5.5",
+        resolution: "1K",
+        aspect: "1:1",
+        count: 1,
+        referenceIds: [ref.id],
+        clientId: crypto.randomUUID(),
+        expectedPrice,
+      }),
+    );
+    expect(launchRes.status).toBe(201);
+    const { generation: launched } = (await launchRes.json()) as { generation: { id: string } };
+
+    const jobs = createGenerationJobs({ ...deps, timers });
+    cleanups.push(() => jobs.stop());
+    jobs.kick();
+    await jobs.idle();
+
+    // После 502 на runFlowNodes задача осталась в submitting, но externalId уже записан как flow:fl_uncertain_55
+    const [taskBeforeVerify] = await db.select().from(providerTasks).where(eq(providerTasks.generationId, launched.id));
+    expect(taskBeforeVerify?.status).toBe("submitting");
+    expect(taskBeforeVerify?.externalId).toBe("flow:fl_uncertain_55");
+
+    // Запускаем запланированный pollPass (verifySubmitting) → восстанавливает готовую картинку без возврата кредитов
+    timers.fireNext();
+    await jobs.idle();
+
+    const [genAfter] = await db.select().from(generations).where(eq(generations.id, launched.id));
+    expect(genAfter?.status).toBe("completed");
+    const [resAfter] = await db.select().from(results).where(eq(results.generationId, launched.id));
+    expect(resAfter?.status).toBe("ready");
+    const [userAfter] = await db.select({ balance: users.balance }).from(users).where(eq(users.id, session.user.id));
+    expect(userAfter?.balance).toBe(10_000 - expectedPrice);
+    expect(seenGenCalls).toEqual([{ flow_id: "fl_uncertain_55", generation_ids: [] }]);
+  });
+
+  it("Audit13 Task8: db-coordinator проверяет beforeSubmit на редком таймере TOUCH_EVERY_MS и сразу выходит через onCancelled без ожидания освобождения слота", async () => {
+    const db = testDb.current.db;
+    const keySetId = crypto.randomUUID();
+    await db.insert(keySets).values({ id: keySetId, name: "Coord Cancel Wait", enabled: true, elevenlabsMode: "mcp" });
+
+    let fakeNow = 1_700_000_000_000;
+    // Занимаем слот чужим владельцем на 60 секунд
+    await db.insert(mcpPacingSlots).values({
+      keySetId,
+      holderId: "other-busy-holder",
+      busyUntil: new Date(fakeNow + 60_000),
+      nextSubmitAt: null,
+    });
+
+    let beforeSubmitCalls = 0;
+    let cancelled = false;
+    let workCalled = false;
+    const coord = createDbMcpCoordinator({
+      db,
+      keySetId,
+      leaseMs: 60_000,
+      maxWaitMs: 1_000,
+      now: () => fakeNow,
+      sleep: async (ms) => {
+        fakeNow += ms;
+      },
+    });
+
+    const outcome = await coord.run(
+      "submit",
+      async () => {
+        workCalled = true;
+        return "done";
+      },
+      {
+        beforeSubmit: async () => {
+          beforeSubmitCalls += 1;
+          // Начальная проверка — true, а через 15с задача отменена
+          return fakeNow < 1_700_000_000_000 + 15_000;
+        },
+        onCancelled: () => {
+          cancelled = true;
+          return "cancelled";
+        },
+      },
+    );
+
+    expect(outcome).toBe("cancelled");
+    expect(cancelled).toBe(true);
+    expect(workCalled).toBe(false);
+    // Выход произошёл на ~15с (не ждали 60с освобождения слота) и beforeSubmit не дёргали на каждом тике
+    expect(fakeNow - 1_700_000_000_000).toBeLessThan(20_000);
+    expect(beforeSubmitCalls).toBe(2);
+  });
+
+  it("Audit14A Task1 (astra#1, codex#1): готовая картинка А принимается сразу до дедлайна, пока опрос задачи Б в том же наборе зависает дольше дедлайна А", async () => {
+    const db = testDb.current.db;
+    const clock = createManualClock(new Date("2026-12-23T10:00:00Z"));
+    const timers = createManualTimers(clock);
+
+    let releaseTaskB!: () => void;
+    const taskBGate = new Promise<void>((resolve) => (releaseTaskB = resolve));
+    let taskBPollStarted!: () => void;
+    const taskBPollStartedPromise = new Promise<void>((resolve) => (taskBPollStarted = resolve));
+    let seq = 0;
+    const runIds = new Map<string, string>();
+
+    const fake = await startFakeAntidebotServer({
+      mcpHandler: async (_profile, body) => {
+        const rpc = (body ?? {}) as { id?: number | string; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+        if (rpc.method === "initialize") {
+          return {
+            httpStatus: 200,
+            headers: { "mcp-session-id": "sess-stream-a14" },
+            body: { jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-03-26" } },
+          };
+        }
+        if (rpc.method === "notifications/initialized") return { httpStatus: 202, body: null };
+        if (rpc.method === "tools/list") {
+          return { httpStatus: 200, body: { jsonrpc: "2.0", id: rpc.id, result: { tools: MCP_TOOLS } } };
+        }
+        if (rpc.method === "tools/call" && rpc.params?.name === "creative_generate_image") {
+          const prompt = String(rpc.params.arguments?.prompt ?? "");
+          const extId = `mcp_stream_${++seq}`;
+          runIds.set(prompt, extId);
+          return {
+            httpStatus: 200,
+            body: {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: { content: [{ type: "text", text: JSON.stringify({ flow_run_id: extId, status: "pending" }) }] },
+            },
+          };
+        }
+        if (rpc.method === "tools/call" && rpc.params?.name === "creative_get_flow_run_status") {
+          const id = String(rpc.params.arguments?.flow_run_id ?? "");
+          if (id === runIds.get("картинка А")) {
+            return {
+              httpStatus: 200,
+              body: {
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: {
+                  content: [
+                    {
+                      type: "text",
+                      text: JSON.stringify({
+                        flow_run_id: id,
+                        status: "completed",
+                        content_url: `https://storage.googleapis.com/fake-el-results/${id}.webp`,
+                        content_mime_type: "image/webp",
+                      }),
+                    },
+                  ],
+                },
+              },
+            };
+          }
+          if (id === runIds.get("зависшая Б")) {
+            taskBPollStarted();
+            await taskBGate;
+            return {
+              httpStatus: 200,
+              body: {
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: {
+                  content: [
+                    {
+                      type: "text",
+                      text: JSON.stringify({
+                        flow_run_id: id,
+                        status: "processing",
+                      }),
+                    },
+                  ],
+                },
+              },
+            };
+          }
+        }
+        return { httpStatus: 200, body: { jsonrpc: "2.0", id: rpc.id, result: {} } };
+      },
+      fetchMediaHandler: () => ({ httpStatus: 200, contentType: "image/webp", body: SAMPLE_IMAGE_BYTES }),
+    });
+    cleanups.push(() => {
+      releaseTaskB();
+      return fake.close();
+    });
+
+    const profileId = "prof_stream_a14";
+    const gatewayToken = "adb_mcp_stream_a14_tok";
+    fake.profiles.set(profileId, {
+      id: profileId,
+      name: "MCP Stream A14",
+      proxy: "http://user:pass@203.0.113.62:8080",
+      platform_os: "linux",
+      keep_open: false,
+      running: false,
+      openedUrls: [],
+      proxyStatus: "ok",
+      proxyExitIp: "203.0.113.62",
+      proxyCountry: "DE",
+      mcpStatus: "connected",
+      mcpUrl: "https://api.elevenlabs.io/v1/mcp",
+      accessTokenExpiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      hasRefreshToken: true,
+      gatewayToken,
+      lastError: null,
+      pendingExpiresAt: null,
+    });
+
+    const config = testConfig({
+      imageProvider: "elevenlabs",
+      generationTimeoutMs: 120_000,
+      antidebot: {
+        baseUrl: fake.baseUrl,
+        apiToken: fake.masterToken,
+        mcpUrl: "https://api.elevenlabs.io/v1/mcp",
+        oauthClientId: "https://vscode.dev/oauth/client-metadata.json",
+      },
+    });
+    const keySetId = crypto.randomUUID();
+    await db.insert(keySets).values({
+      id: keySetId,
+      name: "MCP Stream A14",
+      enabled: true,
+      elevenlabsMode: "mcp",
+      elevenlabsMcpProfileId: profileId,
+      elevenlabsMcpUrl: `${fake.baseUrl}/api/profiles/${profileId}/mcp`,
+      elevenlabsMcpToken: sealMcpToken(cipherOf(config), keySetId, gatewayToken),
+      elevenlabsMcpMaxUsers: 2,
+      elevenlabsMcpLastStatus: "connected",
+    });
+
+    const registry = createKeySetRegistry({
+      config,
+      db,
+      mcpOptions: { submitGapMinMs: 0, submitGapMaxMs: 0, pollGapMinMs: 0, pollGapMaxMs: 0, minPollIntervalMs: 0 },
+    });
+    const { app, deps } = createTestApp(db, { config, clock, keySets: registry });
+    const jobs = createGenerationJobs({ ...deps, timers, safetySweepMs: 25_000 });
+    cleanups.push(() => {
+      releaseTaskB();
+      return jobs.stop();
+    });
+
+    const user = await loginAs(db, { keySetId, balance: 10_000 });
+    const catalog = providerCatalog((await registry.access(keySetId))!);
+    const imgPrice = priceOf(
+      { model: "gpt-image-2.5-flare", quality: "low", resolution: "1K", aspect: "1:1", referenceCount: 0 },
+      1,
+      catalog.priceTable,
+    );
+
+    const launchImg = async (prompt: string) => {
+      const res = await app.request(
+        "/api/generations",
+        jsonRequest(user.headers, {
+          clientId: crypto.randomUUID(),
+          prompt,
+          modelId: "gpt-image-2.5-flare",
+          quality: "low",
+          resolution: "1K",
+          aspect: "1:1",
+          count: 1,
+          referenceIds: [],
+          expectedPrice: imgPrice,
+        }),
+      );
+      expect(res.status).toBe(201);
+      return (await res.json()).generation.id as string;
+    };
+
+    const idA = await launchImg("картинка А");
+    const idB = await launchImg("зависшая Б");
+
+    // Укорачиваем дедлайн А до 20 секунд (Б остаётся со 120 с)
+    await db.update(generations).set({ deadlineAt: new Date(clock.ms() + 20_000) }).where(eq(generations.id, idA));
+
+    await jobs.start();
+    await jobs.idle();
+    expect((await db.select().from(generations).where(eq(generations.id, idA)))[0]?.status).toBe("running");
+    expect((await db.select().from(generations).where(eq(generations.id, idB)))[0]?.status).toBe("running");
+
+    // Запускаем первый опрос (через 2 с): А отвечает сразу, затем опрос переходит к Б и зависает на taskBGate
+    try {
+      timers.fireNext();
+      await taskBPollStartedPromise;
+
+      // Пока Б ещё висит в запросе статуса, А уже должна быть принята как completed / ready!
+      const [genABeforeExpiry] = await db.select().from(generations).where(eq(generations.id, idA));
+      expect(genABeforeExpiry?.status).toBe("completed");
+      const [resABeforeExpiry] = await db.select().from(results).where(eq(results.generationId, idA));
+      expect(resABeforeExpiry?.status).toBe("ready");
+
+      // Сдвигаем часы за дедлайн А (+30 с) и даём сработать safetySweep (expireOverdue), пока Б всё ещё висит
+      clock.advance(30_000);
+      timers.fireNext();
+    } finally {
+      releaseTaskB();
+      await jobs.idle();
+    }
+
+    const [genAAfter] = await db.select().from(generations).where(eq(generations.id, idA));
+    const [resAAfter] = await db.select().from(results).where(eq(results.generationId, idA));
+    expect(genAAfter?.status).toBe("completed");
+    expect(resAAfter?.status).toBe("ready");
+    const refundsA = await db.select().from(creditOperations).where(eq(creditOperations.generationId, idA));
+    expect(refundsA.filter((c) => c.kind === "refund")).toHaveLength(0);
+  });
 });

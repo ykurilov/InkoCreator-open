@@ -691,6 +691,64 @@ describe("prepareLaunch и запуск от агента", () => {
     expect(await balanceOf(session.user.id)).toBe(10_000);
   });
 
+  it("Audit12 Task3: commitLaunch отклоняет MCP-запуск с 503 unavailable при error/quarantined/disconnected, но адаптер набора остаётся для уже запущенных задач", async () => {
+    const db = testDb.current.db;
+    const config = testConfig({ imageProvider: "elevenlabs" });
+    const keySetId = crypto.randomUUID();
+    const cipher = cipherOf(config);
+    await db.insert(keySets).values({
+      id: keySetId,
+      name: "MCP Degraded Block",
+      enabled: true,
+      elevenlabsMode: "mcp",
+      elevenlabsMcpProfileId: "prof-degraded-1",
+      elevenlabsMcpUrl: "http://127.0.0.1:19999/api/profiles/prof-degraded-1/mcp",
+      elevenlabsMcpToken: sealMcpToken(cipher, keySetId, "tok-degraded"),
+      elevenlabsMcpLastStatus: "connected",
+    });
+    const { deps } = createTestApp(db, { config });
+    const session = await loginAs(db, { balance: 10_000, keySetId });
+
+    const draft = {
+      kind: "image" as const,
+      prompt: "горы на рассвете",
+      modelId: "gpt-image-2.6-sunburst",
+      quality: "low",
+      resolution: "1K",
+      aspect: "1:1",
+      count: 1,
+      referenceIds: [] as string[],
+    };
+    const plan = await prepareLaunch(deps, session.user.id, draft);
+
+    const { createKeySetRegistry } = await import("@server/key-sets/registry");
+    const registry = createKeySetRegistry({ config, db });
+
+    for (const degraded of ["error", "quarantined", "disconnected"] as const) {
+      await db.update(keySets).set({ elevenlabsMcpLastStatus: degraded }).where(eq(keySets.id, keySetId));
+      registry.invalidate(keySetId);
+
+      // Каталог закрыт для новых запусков
+      expect(await registry.access(keySetId)).toEqual({});
+      // commitLaunch отклоняет запуск до списания
+      await expect(
+        commitLaunch(deps, session.user.id, plan, {
+          clientId: crypto.randomUUID(),
+          requestHash: requestHashOf(draft),
+          modelId: draft.modelId,
+          count: draft.count,
+        }),
+      ).rejects.toSatisfy((error: unknown) => error instanceof HttpError && error.status === 503 && error.code === "unavailable");
+
+      // Адаптер для уже запущенных задач не отключается
+      await registry.load([keySetId]);
+      expect(registry.adapter("elevenlabs", keySetId)).toBeDefined();
+    }
+
+    expect(await countRows(db, session.user.id)).toEqual({ gens: 0, results: 0, operations: 0 });
+    expect(await balanceOf(session.user.id)).toBe(10_000);
+  });
+
   it("Audit9 F6 + F8: удалённая ячейка цены между prepare и commitLaunch и overflow цены отдают 503 unavailable, а минимальная наценка не даёт 0 кредитов", async () => {
     const db = testDb.current.db;
     const config = testConfig({ imageProvider: "elevenlabs" });

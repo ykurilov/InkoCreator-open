@@ -100,6 +100,11 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...full, IMAGE_PROVIDER: "fake" })).toThrow(/IMAGE_PROVIDER/);
   });
 
+  it("Audit12 Task12e: запрещает устаревшее значение IMAGE_PROVIDER=runware", () => {
+    expect(() => loadConfig({ ...full, IMAGE_PROVIDER: "runware" })).toThrow(ConfigError);
+    expect(() => loadConfig({ ...minimalTest, IMAGE_PROVIDER: "runware" })).toThrow(/IMAGE_PROVIDER/);
+  });
+
   it("раздаёт собранный клиент в продакшене или по SERVE_CLIENT=1", () => {
     expect(loadConfig(full).serveClient).toBe(true);
     expect(loadConfig(minimalTest).serveClient).toBe(false);

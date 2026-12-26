@@ -7,6 +7,7 @@ import { noteLaunchItem } from "@/features/feed/sending-store";
 import { loadUser, loginUrl } from "./auth-client";
 import { fetchBootstrapUntil, queryKeys, type Bootstrap } from "./bootstrap";
 import { noticeServerBuild } from "./staleBuildReload";
+import { creditHistoryKey } from "./wallet";
 
 const RECONNECT_MS = 3000;
 const STALE_MS = 6 * 60 * 60 * 1000;
@@ -43,7 +44,7 @@ export function connectEvents(client: QueryClient): () => void {
     syncedAt = Date.now();
     void refetchFeed(client);
     void refreshCatalog();
-    for (const queryKey of [["result"], ["generation"], ["result-neighbors"], queryKeys.balance, queryKeys.expiring]) {
+    for (const queryKey of [["result"], ["generation"], ["result-neighbors"], queryKeys.balance, queryKeys.expiring, creditHistoryKey]) {
       void client.invalidateQueries({ queryKey });
     }
   };
@@ -89,6 +90,7 @@ export function connectEvents(client: QueryClient): () => void {
       if (data?.expiring) client.setQueryData(queryKeys.expiring, data.expiring);
       void client.cancelQueries({ queryKey: queryKeys.balance });
       void client.cancelQueries({ queryKey: queryKeys.expiring });
+      void client.invalidateQueries({ queryKey: creditHistoryKey });
     });
     listen("generation", (e) => {
       const id = (parse(e) as { id?: string } | null)?.id;

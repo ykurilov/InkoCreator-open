@@ -13,7 +13,7 @@ import { api } from "@/lib/api";
 
 export const adminKeys = {
   all: ["admin"] as const,
-  users: (filter: UsersFilter) => ["admin", "users", filter] as const,
+  users: (filter: UsersFilter, offset = 0) => ["admin", "users", filter, offset] as const,
   user: (id: string) => ["admin", "user", id] as const,
   operations: (userId: string) => ["admin", "operations", userId] as const,
   models: ["admin", "models"] as const,
@@ -26,14 +26,16 @@ const sendJson = <T>(method: "POST" | "PATCH" | "PUT" | "DELETE", path: string, 
 
 const post = <T>(path: string, body: unknown = {}, signal?: AbortSignal) => sendJson<T>("POST", path, body, signal);
 
-export function usersSearch(filter: UsersFilter): string {
+export function usersSearch(filter: UsersFilter, extra?: { page?: number; offset?: number }): string {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(filter)) if (value && !(key === "sort" && value === "created_desc")) params.set(key, value);
+  if (extra?.page && extra.page > 1) params.set("page", String(extra.page));
+  if (extra?.offset && extra.offset > 0) params.set("offset", String(extra.offset));
   const text = params.toString();
   return text ? `?${text}` : "";
 }
 
-export const listUsers = (filter: UsersFilter) => api<ListUsersResponse>(`/api/admin/users${usersSearch(filter)}`);
+export const listUsers = (filter: UsersFilter, offset = 0) => api<ListUsersResponse>(`/api/admin/users${usersSearch(filter, { offset })}`);
 export const getUser = async (id: string): Promise<AdminUser> => (await api<UserResponse>(`/api/admin/users/${id}`)).user;
 export const usersCsvUrl = (filter: UsersFilter) => `/api/admin/users.csv${usersSearch(filter)}`;
 export const createUser = async (body: CreateUserBody): Promise<AdminUser> => (await post<UserResponse>("/api/admin/users", body)).user;

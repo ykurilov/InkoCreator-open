@@ -1,4 +1,6 @@
 import { z } from "zod";
+import type { PublicCatalog } from "../catalog-core.ts";
+import type { PublicVideoCatalog } from "../video-types.ts";
 
 // Адреса «Моих моделей».
 
@@ -26,4 +28,5 @@ export type AdminModelsKind = {
   /** Версия отметок вкладки: растёт с каждой записью (микросекунды последней), null — отметок ещё не было. */
   revision: number | null;
 };
-export type AdminModelsDto = { image: AdminModelsKind; video: AdminModelsKind };
+export type AdminModelsCatalog = PublicCatalog & { video: PublicVideoCatalog };
+export type AdminModelsDto = { image: AdminModelsKind; video: AdminModelsKind; catalog?: AdminModelsCatalog };

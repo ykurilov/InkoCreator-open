@@ -7,6 +7,7 @@ import { fetchBootstrap, queryKeys } from "./bootstrap";
 const AFTER_EXPIRY_MS = 3000;
 const RETRY_MS = 30_000;
 const MAX_WAIT_MS = 2 ** 31 - 1;
+export const creditHistoryKey = ["credit-history"] as const;
 
 export async function refreshWallet(client: QueryClient): Promise<WalletDto> {
   const startedAt = Date.now();
@@ -32,21 +33,40 @@ export function useSpendable(): number {
   return useQuery({ queryKey: queryKeys.balance, queryFn: async () => (await fetchBootstrap()).balance, staleTime: Infinity }).data ?? 0;
 }
 
+export function scheduleCreditsExpiryRefresh(client: QueryClient, expiresAt: string): () => void {
+  const targetMs = Date.parse(expiresAt) + AFTER_EXPIRY_MS;
+  if (!Number.isFinite(targetMs)) return () => {};
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const check = async () => {
+    const wallet = await refreshWallet(client).catch(() => null);
+    if (stopped || (wallet && wallet.expiring.expiresAt !== expiresAt)) return;
+    timer = setTimeout(() => void check(), RETRY_MS);
+  };
+
+  const schedule = () => {
+    if (stopped) return;
+    const remaining = targetMs - Date.now();
+    if (remaining > MAX_WAIT_MS) {
+      timer = setTimeout(schedule, MAX_WAIT_MS);
+      return;
+    }
+    timer = setTimeout(() => void check(), Math.max(0, remaining));
+  };
+
+  schedule();
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+  };
+}
+
 export function useRefreshOnCreditsExpiry() {
   const client = useQueryClient();
   const expiresAt = useExpiringCredits()?.expiresAt;
   useEffect(() => {
     if (!expiresAt) return;
-    const wait = Date.parse(expiresAt) - Date.now() + AFTER_EXPIRY_MS;
-    if (wait > MAX_WAIT_MS) return;
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const check = async () => {
-      const wallet = await refreshWallet(client).catch(() => null);
-      if (stopped || (wallet && wallet.expiring.expiresAt !== expiresAt)) return;
-      timer = setTimeout(() => void check(), RETRY_MS);
-    };
-    timer = setTimeout(() => void check(), Math.max(0, wait));
-    return () => { stopped = true; clearTimeout(timer); };
+    return scheduleCreditsExpiryRefresh(client, expiresAt);
   }, [client, expiresAt]);
 }

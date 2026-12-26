@@ -34,6 +34,7 @@ import { useAnnotationFont } from "./editor/annotations/useAnnotationFont";
 import { useAnnotations } from "./editor/annotations/useAnnotations";
 import { KindMenuButton } from "./editor/masks/MasksPanel";
 import { useAreaMasks } from "./editor/masks/useAreaMasks";
+import { DiscardDialog, useBeforeUnload } from "./editor/editor-shared";
 import { useFocusInside, useViewerLayers } from "./layers";
 
 const OPEN_POPUP = ".yk-overlay, .picker__pop, .add-menu, .mask-menu";
@@ -126,26 +127,41 @@ export function BrushEdit({ item, catalog, onClose, onLaunched }: { item: FeedIt
     return true;
   };
 
+  const [leaving, setLeaving] = useState<{ proceed: () => void } | null>(null);
+  const leavingRef = useRef(leaving);
+  leavingRef.current = leaving;
+  const unsavedRef = useRef(false);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  const requestClose = useCallback(() => {
+    if (inFlight.current) return;
+    if (!unsavedRef.current) return closeRef.current();
+    setLeaving({ proceed: () => closeRef.current() });
+  }, []);
+  useBeforeUnload(() => unsavedRef.current || inFlight.current);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || document.querySelector(OPEN_POPUP)) return;
       e.preventDefault();
       e.stopPropagation();
-      if (!unselectNote.current() && !inFlight.current) onClose();
+      if (!unselectNote.current() && !inFlight.current) requestClose();
     };
     document.addEventListener("keydown", onKey, true);
     return () => document.removeEventListener("keydown", onKey, true);
-  }, [onClose]);
+  }, [requestClose]);
 
-  const closeRef = useRef(onClose);
-  closeRef.current = onClose;
   const backRef = useRef<{ open: () => void } | null>(null);
   const onBack = useCallback((open: boolean) => {
     if (open) return;
+    if (inFlight.current) { backRef.current?.open(); return; }
+    if (leavingRef.current) { backRef.current?.open(); setLeaving(null); return; }
     const popup = document.querySelector(OPEN_POPUP);
-    if (!inFlight.current && !popup && !unselectNote.current()) return closeRef.current();
+    if (popup) { backRef.current?.open(); closePopupLikeEscape(); return; }
+    if (unselectNote.current()) { backRef.current?.open(); return; }
+    if (!unsavedRef.current) return closeRef.current();
     backRef.current?.open();
-    if (popup) closePopupLikeEscape();
+    setLeaving({ proceed: () => closeRef.current() });
   }, []);
   backRef.current = useBackToClose(true, onBack, "brushEdit");
   useFocusInside(rootRef);
@@ -230,6 +246,7 @@ export function BrushEdit({ item, catalog, onClose, onLaunched }: { item: FeedIt
   const model = catalog.models.find((m) => m.id === panel.modelId);
 
   const references = panel.references, onlyNotes = noted && notesOnly, hasPrompt = prompt.trim().length > 0;
+  unsavedRef.current = strokes.length > 0 || notesCtl.notes.length > 0 || hasPrompt || pendingArea;
   const plan = brushPlan({ painted, erased, hasPrompt, noted }), whole = plan.editWhole;
   const limit = model ? editReferenceLimit(model, references.length, { notes, notesOnly: onlyNotes, whole }) : null;
   const ask = { prompt, references: references.length, notes };
@@ -310,6 +327,7 @@ export function BrushEdit({ item, catalog, onClose, onLaunched }: { item: FeedIt
   );
 
   return createPortal(
+    <>
     <div ref={rootRef} className="brush" role="dialog" aria-modal="true" aria-label="Править кистью" tabIndex={-1}
       style={{ ["--brush-ratio" as string]: item.width / item.height } as CSSProperties} data-testid="brush-edit" {...drop}>
       <div className="brush__stage" inert={sending !== null}>
@@ -326,7 +344,7 @@ export function BrushEdit({ item, catalog, onClose, onLaunched }: { item: FeedIt
       <aside className="brush__panel">
         <header className="brush__head">
           <strong>Править кистью</strong>
-          <Button variant="ghost" icon={XIcon} {...tip("Закрыть")} onClick={onClose} disabled={sending !== null} data-testid="brush-close" />
+          <Button variant="ghost" icon={XIcon} {...tip("Закрыть")} onClick={requestClose} disabled={sending !== null} data-testid="brush-close" />
         </header>
 
         <div className="brush__tools" inert={sending !== null}>
@@ -405,7 +423,9 @@ export function BrushEdit({ item, catalog, onClose, onLaunched }: { item: FeedIt
           {actionButton("edit", "Изменить", editReady, editQuote.price, "Закрашенное или отмеченное изменится, как написано или показано пометками. Ничего не выделено — изменится вся картинка", "brush-run")}
         </div>
       </aside>
-    </div>,
+    </div>
+    <DiscardDialog leaving={leaving} onClose={() => setLeaving(null)} testPrefix="brush" />
+    </>,
     host,
   );
 }

@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
-RUN cargo build --jobs 3 --release --locked --bin antidebot-browser
+RUN cargo build --release --locked --bin antidebot-browser
 
 # Stage 2: Ubuntu 24.04 runtime with Xvfb, Openbox, noVNC, Ubuntu Desktop fonts, and AliasMode Chromium 159
 FROM ubuntu:24.04 AS runtime
@@ -114,18 +114,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     x11vnc \
     websockify \
     novnc \
-    && sed -i -e 's/# en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' -e 's/# en_GB.UTF-8 UTF-8/en_GB.UTF-8 UTF-8/' /etc/locale.gen \
-    && locale-gen en_US.UTF-8 en_GB.UTF-8 \
+    && sed -i -e 's/# en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' -e 's/# en_GB.UTF-8 UTF-8/en_GB.UTF-8 UTF-8/' -e 's/# ru_RU.UTF-8 UTF-8/ru_RU.UTF-8 UTF-8/' /etc/locale.gen \
+    && locale-gen en_US.UTF-8 en_GB.UTF-8 ru_RU.UTF-8 \
     && update-locale LANG=en_US.UTF-8 \
     && fc-cache -f \
     && rm -rf /var/lib/apt/lists/*
 
 # Download, verify (two-layer SHA-256), and unpack pinned AliasMode Chromium 159 Linux x64
-ARG ALIASMODE_VERSION=159.0.8154.34
-ARG ALIASMODE_TAG=v159.0.8154.34-aliasmode.1
-ARG ALIASMODE_ARCHIVE=aliasmode-chromium-159.0.8154.34-linux-x64.tar.zst
-ARG ALIASMODE_ARCHIVE_SHA256=bbc9a86fe2a0632fa79ba898e8834ec75769222c6bb31cee49191e2c3b864982
-ARG ALIASMODE_CHROME_SHA256=fa06640b9efc2b537a2de3775fb70e59f284c15ecf2dcda539ea1026f7c883d5
+ARG ALIASMODE_VERSION=159.0.8154.113
+ARG ALIASMODE_TAG=v159.0.8154.113-aliasmode.1
+ARG ALIASMODE_ARCHIVE=aliasmode-chromium-159.0.8154.113-linux-x64.tar.zst
+ARG ALIASMODE_ARCHIVE_SHA256=b9a1c12c79291af87f0292566b69fa5ee208aa37f15a8ce7b509f6960ee25c6e
+ARG ALIASMODE_CHROME_SHA256=29a037cf23dab06900496b8828fbc3b545366ef97b33f20012f0e2a9d9d8b471
 
 RUN set -eux; \
     mkdir -p /opt/antidebot/runtimes /tmp/chromium-dl; \

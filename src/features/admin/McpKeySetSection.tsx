@@ -215,7 +215,22 @@ export function McpKeySetSection({ keySet, antidebot }: { keySet: AdminKeySet; a
   });
 
   const connectMcp = useMutation({
-    mutationFn: () => connectAntidebotMcp(keySet.id),
+    mutationFn: async () => {
+      const canTryFinalize =
+        !keySet.elevenlabsMcpConnected &&
+        (keySet.elevenlabsMcpLastStatus === "error" || keySet.elevenlabsMcpLastStatus === "pending");
+      if (canTryFinalize) {
+        try {
+          const finalized = await finalizeAntidebotMcp(keySet.id);
+          if (finalized.status === "connected" && finalized.keySet.elevenlabsMcpConnected) {
+            return { kind: "finalized" as const, res: finalized };
+          }
+        } catch (error) {
+          if (!(error instanceof ApiRequestError && error.status === 404)) throw error;
+        }
+      }
+      return { kind: "connect" as const, res: await connectAntidebotMcp(keySet.id) };
+    },
     onMutate: () => {
       setMcpNotice(null);
       setBrowserError(null);
@@ -223,7 +238,29 @@ export function McpKeySetSection({ keySet, antidebot }: { keySet: AdminKeySet; a
       setPollBrowserOpenNotice(null);
       setBrowserActionLoading("connect");
     },
-    onSuccess: (res) => {
+    onSuccess: (result) => {
+      if (result.kind === "finalized") {
+        const { res } = result;
+        stopPolling(null);
+        patchKeySetInCache(queryClient, res.keySet);
+        pendingKeyRef.current = pendingKeyOf(res.keySet);
+        setBrowserError(null);
+        setPollError(null);
+        setMcpNotice({
+          tone: "neutral",
+          message: res.browserStopped ? "MCP подключён, браузер закрыт" : "MCP подключён",
+        });
+        if (res.browserStopped) {
+          setBrowserOpen(false);
+          setBrowserMinimized(false);
+          setPollBrowserOpenNotice(null);
+        } else if (browserOpen) {
+          setPollBrowserOpenNotice("Подключено, браузер остался открыт.");
+        }
+        void refreshAll();
+        return;
+      }
+      const { res } = result;
       patchKeySetInCache(queryClient, res.keySet);
       pendingKeyRef.current = pendingKeyOf(res.keySet);
       setVncPath(res.vncPath || DEFAULT_VNC_PATH);
@@ -254,6 +291,17 @@ export function McpKeySetSection({ keySet, antidebot }: { keySet: AdminKeySet; a
       stopPolling(null); setConfirmingDisconnect(false);
       setMcpNotice({ tone: "neutral", message: "MCP отключён" });
       patchKeySetInCache(queryClient, res.keySet);
+      void refreshAll();
+    },
+    onError: (err) => {
+      const rejectedBeforeClear = err instanceof ApiRequestError && (err.status === 409 || err.status === 404 || err.status === 503);
+      if (!rejectedBeforeClear) {
+        stopPolling(null);
+        setMcpNotice({
+          tone: "danger",
+          message: `Локально подключение могло уже отключиться, но шлюз браузера вернул ошибку: ${err.message}`,
+        });
+      }
       void refreshAll();
     },
   });
@@ -293,7 +341,9 @@ export function McpKeySetSection({ keySet, antidebot }: { keySet: AdminKeySet; a
     connected: `Подключение активно${keySet.elevenlabsMcpConnectedAt ? ` с ${formatDate(keySet.elevenlabsMcpConnectedAt)}` : ""}. Все запросы ElevenLabs идут через защищённый шлюз.`,
     pending: "Подтвердите доступ в открывшемся окне браузера. Как только подтверждение завершится, статус обновится сам и браузер закроется.",
     quarantined: "Прокси профиля временно заблокирован или недоступен. Проверьте или замените прокси на Шаге 1, затем нажмите «Восстановить подключение».",
-    broken: "Связь с аккаунтом ElevenLabs прервалась. Нажмите «Восстановить подключение» и подтвердите вход в браузере.",
+    broken: keySet.elevenlabsMcpLastStatus === "pending"
+      ? "Время ожидания подтверждения в браузере вышло. Нажмите «Восстановить подключение» и подтвердите вход заново."
+      : "Связь с аккаунтом ElevenLabs прервалась. Нажмите «Восстановить подключение» и подтвердите вход в браузере.",
     idle: "После входа в ElevenLabs нажмите «Подключить MCP» и подтвердите доступ в браузере.",
   };
 

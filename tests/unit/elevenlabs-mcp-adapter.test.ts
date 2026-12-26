@@ -1,12 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { reportProviderPriceMismatch } from "@server/generation/jobs";
+import { configureErrorLog } from "@server/error-log";
 import { createElevenLabsMcpProvider } from "@server/providers/elevenlabs-mcp";
 import {
+  buildGenerationsToolArgs,
   buildImageToolArgs,
   buildVideoToolArgs,
   hasLiveAssetUpload,
   hasLiveFlowProtocol,
   imageReferencePortOf,
   neutralClientMessage,
+  parseGenerationsToolResult,
   parseStatusToolResult,
   parseSubmitToolResult,
   resolveMcpTools,
@@ -2132,5 +2136,813 @@ describe("Живой Flow-протокол ElevenLabs MCP: референсы, �
     const rateLimited = await runLegacyUploadMedia("Rate limit exceeded (429)");
     expect(rateLimited).toBeInstanceOf(MediaUploadError);
     expect(rateLimited).toMatchObject({ retryable: true, retryAfterMs: 5_000 });
+  });
+
+  it("Audit12 Task1: submitViaFlow вызывает onExternalId(flow:<flowId>) до runFlowNodes и poll по flow:<flowId> восстанавливает результат после обрыва", async () => {
+    const remembered: string[] = [];
+    const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const mcpUrl = "http://127.0.0.1:19999/api/profiles/p-flow-drop/mcp";
+    const flowTools = [
+      { name: "creative_create_asset_upload", inputSchema: { type: "object", properties: { name: { type: "string" }, mime_type: { type: "string" }, file_size: { type: "integer" } } } },
+      { name: "creative_finalize_asset_upload", inputSchema: { type: "object", properties: { asset_id: { type: "string" } } } },
+      { name: "creative_create_flow", inputSchema: { type: "object", properties: {} } },
+      { name: "creative_add_flow_asset_node", inputSchema: { type: "object", properties: { flow_id: { type: "string" }, modality: { type: "string" }, content_asset_id: { type: "string" } } } },
+      { name: "creative_add_flow_node", inputSchema: { type: "object", properties: { flow_id: { type: "string" }, node_type: { type: "string" }, model_id: { type: "string" }, prompt: { type: "string" }, model_parameters: { type: "object" } } } },
+      { name: "creative_connect_flow_nodes", inputSchema: { type: "object", properties: { flow_id: { type: "string" }, edges: { type: "array" } } } },
+      { name: "creative_run_flow_nodes", inputSchema: { type: "object", properties: { flow_id: { type: "string" }, node_ids: { type: "array" }, generations_count: { type: "integer" } } } },
+      { name: "creative_get_flow_run_status", inputSchema: { type: "object", properties: { flow_id: { type: "string" }, session_ids: { type: "array" } }, required: ["flow_id", "session_ids"] } },
+      { name: "creative_get_generations", inputSchema: { type: "object", properties: { flow_id: { type: "string" }, generation_ids: { type: "array" } } } },
+    ];
+
+    const fetchStub: typeof fetch = async (input, init) => {
+      if (String(input) === `${mcpUrl}/upload-media`) {
+        return new Response(JSON.stringify({ ok: true, status: 200, bytes_uploaded: 4 }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+      if (rpc.method === "initialize") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-03-26" } }), {
+          status: 200,
+          headers: { "content-type": "application/json", "mcp-session-id": "s-drop" },
+        });
+      }
+      if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (rpc.method === "tools/list") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { tools: flowTools } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (rpc.method === "tools/call") {
+        const name = String(rpc.params?.name ?? "");
+        const args = (rpc.params?.arguments ?? {}) as Record<string, unknown>;
+        toolCalls.push({ name, args });
+        const okJson = (payload: unknown) =>
+          new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: JSON.stringify(payload) }] } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        if (name === "creative_create_asset_upload") return okJson({ asset_id: "ast_drop_1", upload_url: "https://elevenlabsusercontent.com/uploads/ast_drop_1?sig=ok" });
+        if (name === "creative_finalize_asset_upload") return okJson({ asset_id: "ast_drop_1", status: "ready" });
+        if (name === "creative_create_flow") return okJson({ flow_id: "fl_drop_77" });
+        if (name === "creative_add_flow_asset_node") return okJson({ node_id: "node_asset_1" });
+        if (name === "creative_add_flow_node") return okJson({ node_id: "node_gen_1" });
+        if (name === "creative_connect_flow_nodes") return okJson({ ok: true });
+        if (name === "creative_run_flow_nodes") {
+          expect(remembered).toEqual(["flow:fl_drop_77"]);
+          throw new Error("socket hang up");
+        }
+        if (name === "creative_get_generations") {
+          return okJson({
+            generations: [
+              {
+                generation_id: "gen_recovered_77",
+                status: "completed",
+                full_res_url: "https://storage.googleapis.com/elevenlabs-gen/recovered_77.png",
+                mime_type: "image/png",
+              },
+            ],
+          });
+        }
+      }
+      throw new Error(`unexpected ${String(input)}`);
+    };
+
+    const provider = createElevenLabsMcpProvider(
+      { mcpUrl, gatewayToken: "adb_mcp_test_tok" },
+      { fetch: fetchStub, submitGapMinMs: 0, submitGapMaxMs: 0, pollGapMinMs: 0, pollGapMaxMs: 0 },
+    );
+
+    const task: ImageTask = {
+      taskId: "t-drop",
+      modelId: "seedream-5.5",
+      prompt: "портрет",
+      resolution: "1K",
+      aspect: "1:1",
+      count: 1,
+      references: [{ dataUri: "data:image/png;base64,iVBORw0KGgo=" }],
+    };
+
+    await expect(
+      provider.submit(task, {
+        onExternalId: async (extId) => {
+          remembered.push(extId);
+        },
+      }),
+    ).rejects.toThrow();
+
+    expect(remembered).toEqual(["flow:fl_drop_77"]);
+
+    const events = await provider.poll(["flow:fl_drop_77"], { kinds: new Map([["flow:fl_drop_77", "image"]]) });
+    expect(events).toEqual([
+      {
+        kind: "image",
+        taskId: "flow:fl_drop_77",
+        imageId: "gen_recovered_77",
+        url: "https://storage.googleapis.com/elevenlabs-gen/recovered_77.png",
+        costUsd: null,
+      },
+    ]);
+    expect(toolCalls.at(-1)).toEqual({
+      name: "creative_get_generations",
+      args: { flow_id: "fl_drop_77" },
+    });
+  });
+
+  it("Audit12 Task3: accessOf блокирует error, quarantined, disconnected, expired, failed, pending и разрешает connected/null/undefined", () => {
+    for (const bad of ["pending", "error", "quarantined", "disconnected", "expired", "failed"]) {
+      expect(accessOf(BASE_SECRETS, SETTINGS, false, bad), `status=${bad}`).toEqual({});
+    }
+    for (const ok of ["connected", null, undefined] as const) {
+      expect(accessOf(BASE_SECRETS, SETTINGS, false, ok), `status=${String(ok)}`).toEqual({
+        elevenlabs: { prices: SETTINGS.elevenlabsPrices },
+      });
+    }
+  });
+
+  it("Audit12 Task10: actualProviderCredits передаётся в onActualProviderCredits (submit и poll), а расхождение логируется через generation.provider_price_mismatch", async () => {
+    const reported: Array<{ phase: string; credits: number; taskId?: string }> = [];
+    const fetchStub: typeof fetch = async (_url, init) => {
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method: string; params?: { name?: string } };
+      if (rpc.method === "initialize") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-03-26" } }), {
+          status: 200,
+          headers: { "content-type": "application/json", "mcp-session-id": "s-mismatch" },
+        });
+      }
+      if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (rpc.method === "tools/list") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: { tools: [{ name: "creative_generate_image" }, { name: "creative_get_flow_run_status" }] },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (rpc.method === "tools/call" && rpc.params?.name === "creative_generate_image") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: { content: [{ type: "text", text: JSON.stringify({ flow_run_id: "run_pm_1", status: "pending", credits_used: 350 }) }] },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (rpc.method === "tools/call" && rpc.params?.name === "creative_get_flow_run_status") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    flow_run_id: "run_pm_1",
+                    status: "completed",
+                    content_url: "https://storage.googleapis.com/el/pm.png",
+                    content_mime_type: "image/png",
+                    credits_used: 420,
+                  }),
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`unexpected ${rpc.method}`);
+    };
+
+    const provider = createElevenLabsMcpProvider(
+      { mcpUrl: "http://127.0.0.1:19999/api/profiles/p1/mcp", gatewayToken: "adb_mcp_tok" },
+      { fetch: fetchStub, submitGapMinMs: 0, submitGapMaxMs: 0, pollGapMinMs: 0, pollGapMaxMs: 0 },
+    );
+
+    await provider.submit(
+      { taskId: "t-pm", modelId: "gpt-image-2.5-flare", prompt: "cat", resolution: "1K", aspect: "1:1", count: 1, references: [] },
+      { onActualProviderCredits: (credits) => reported.push({ phase: "submit", credits }) },
+    );
+    await provider.poll(["run_pm_1"], {
+      onActualProviderCredits: (taskId, credits) => reported.push({ phase: "poll", taskId, credits }),
+    });
+
+    expect(reported).toEqual([
+      { phase: "submit", credits: 350 },
+      { phase: "poll", taskId: "run_pm_1", credits: 420 },
+    ]);
+
+    configureErrorLog(undefined);
+    const logged: Array<Record<string, unknown>> = [];
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      try {
+        logged.push(JSON.parse(String(chunk)) as Record<string, unknown>);
+      } catch {
+        // ignore non-json
+      }
+      return true;
+    });
+    try {
+      const gen = { id: "gen-pm-1", userId: "u-1", modelId: "seedream-5.5", provider: "elevenlabs" as const, pricePerImage: 200, count: 1 };
+      reportProviderPriceMismatch(gen, 200, 200);
+      expect(logged).toHaveLength(0);
+
+      reportProviderPriceMismatch(gen, 200, 420);
+      expect(logged).toHaveLength(1);
+      expect(logged[0]).toMatchObject({
+        level: "warn",
+        event: "generation.provider_price_mismatch",
+        generationId: "gen-pm-1",
+        model: "seedream-5.5",
+        details: expect.objectContaining({
+          expectedCredits: 200,
+          actualProviderCredits: 420,
+          model: "seedream-5.5",
+          generationId: "gen-pm-1",
+        }),
+      });
+    } finally {
+      stderrSpy.mockRestore();
+    }
+  });
+
+  it("Audit13 Task2: buildGenerationsToolArgs передаёт пустой массив generation_ids/generationIds/ids, если поле обязательное в inputSchema.required", () => {
+    expect(
+      buildGenerationsToolArgs("fl_1", [], {
+        name: "creative_get_generations",
+        inputSchema: {
+          type: "object",
+          properties: { flow_id: { type: "string" }, generation_ids: { type: "array" } },
+          required: ["flow_id", "generation_ids"],
+        },
+      }),
+    ).toEqual({ flow_id: "fl_1", generation_ids: [] });
+
+    expect(
+      buildGenerationsToolArgs("fl_2", [], {
+        name: "creative_get_generations",
+        inputSchema: {
+          type: "object",
+          properties: { flowId: { type: "string" }, generationIds: { type: "array" } },
+          required: ["flowId", "generationIds"],
+        },
+      }),
+    ).toEqual({ flowId: "fl_2", generationIds: [] });
+
+    expect(
+      buildGenerationsToolArgs("fl_3", [], {
+        name: "creative_get_generations",
+        inputSchema: {
+          type: "object",
+          properties: { flow_id: { type: "string" }, generation_ids: { type: "array" } },
+        },
+      }),
+    ).toEqual({ flow_id: "fl_3" });
+  });
+
+  it("Audit13 Task3(в): parseSubmitToolResult принимает ответ runFlowNodes с одним flow_id (или fallbackFlowId) как flow:<flowId>", () => {
+    const task: ImageTask = {
+      taskId: "t-flow-only",
+      modelId: "seedream-5.5",
+      prompt: "кот",
+      resolution: "1K",
+      aspect: "1:1",
+      count: 1,
+      references: [],
+    };
+    const withFlowId = parseSubmitToolResult(
+      { content: [{ type: "text", text: JSON.stringify({ flow_id: "fl_only_42", status: "queued" }) }] },
+      task,
+      "fl_only_42",
+    );
+    expect(withFlowId).toEqual({ kind: "accepted", externalId: "flow:fl_only_42" });
+
+    const withFallbackOnly = parseSubmitToolResult(
+      { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] },
+      task,
+      "fl_fallback_99",
+    );
+    expect(withFallbackOnly).toEqual({ kind: "accepted", externalId: "flow:fl_fallback_99" });
+  });
+
+  it("Audit13 Task3: parsePollPayload для flow:<flowId> возвращает unknown_task на 404/not found и на пустой список генераций", () => {
+    expect(
+      parseGenerationsToolResult(
+        { isError: true, content: [{ type: "text", text: "Flow fl_missing not found (404)" }] },
+        "flow:fl_missing",
+        "image",
+      ),
+    ).toEqual({ event: { kind: "unknown_task", taskId: "flow:fl_missing" } });
+
+    expect(
+      parseGenerationsToolResult(
+        { content: [{ type: "text", text: JSON.stringify({ flow_id: "fl_empty", generations: [] }) }] },
+        "flow:fl_empty",
+        "image",
+      ),
+    ).toEqual({ event: { kind: "unknown_task", taskId: "flow:fl_empty" } });
+
+    expect(
+      parseGenerationsToolResult(
+        { content: [{ type: "text", text: "[]" }] },
+        "flow:fl_empty_arr",
+        "image",
+      ),
+    ).toEqual({ event: { kind: "unknown_task", taskId: "flow:fl_empty_arr" } });
+
+    expect(
+      parseStatusToolResult(
+        { content: [{ type: "text", text: JSON.stringify({ flow_id: "fl_empty_sess", sessions: [] }) }] },
+        "flow:fl_empty_sess",
+        "image",
+      ),
+    ).toEqual({ event: { kind: "unknown_task", taskId: "flow:fl_empty_sess" } });
+
+    // Нераспознанный текст/мусор — не unknown_task (временная ошибка)
+    expect(
+      parseGenerationsToolResult(
+        { content: [{ type: "text", text: "temporary gateway text" }] },
+        "flow:fl_garbled",
+        "image",
+      ),
+    ).toEqual({ event: null });
+  });
+
+  it("Audit13 Task3: pollOne для flow:<flowId> пробует creative_get_generations, если getStatus без обязательного session_ids вернул 404/unknown_task", async () => {
+    const called: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const fetchStub: typeof fetch = async (_url, init) => {
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+      if (rpc.method === "initialize") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-03-26" } }), {
+          status: 200,
+          headers: { "content-type": "application/json", "mcp-session-id": "s-fallback" },
+        });
+      }
+      if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (rpc.method === "tools/list") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              tools: [
+                {
+                  name: "creative_get_flow_run_status",
+                  inputSchema: { type: "object", properties: { flow_id: { type: "string" }, session_ids: { type: "array" } }, required: ["flow_id"] },
+                },
+                {
+                  name: "creative_get_generations",
+                  inputSchema: { type: "object", properties: { flow_id: { type: "string" }, generation_ids: { type: "array" } }, required: ["flow_id", "generation_ids"] },
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (rpc.method === "tools/call") {
+        const name = String(rpc.params?.name ?? "");
+        const args = (rpc.params?.arguments ?? {}) as Record<string, unknown>;
+        called.push({ name, args });
+        if (name === "creative_get_flow_run_status") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: { isError: true, content: [{ type: "text", text: "404 session not found" }] },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (name === "creative_get_generations") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      generations: [
+                        {
+                          generation_id: "gen_fb_1",
+                          status: "completed",
+                          full_res_url: "https://storage.googleapis.com/el/fb_1.png",
+                          mime_type: "image/png",
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+      }
+      throw new Error(`unexpected ${rpc.method}`);
+    };
+
+    const provider = createElevenLabsMcpProvider(
+      { mcpUrl: "http://127.0.0.1:19999/api/profiles/p1/mcp", gatewayToken: "adb_mcp_tok" },
+      { fetch: fetchStub, submitGapMinMs: 0, submitGapMaxMs: 0, pollGapMinMs: 0, pollGapMaxMs: 0 },
+    );
+
+    const events = await provider.poll(["flow:fl_fb_1"], { kinds: new Map([["flow:fl_fb_1", "image"]]) });
+    expect(events).toEqual([
+      {
+        kind: "image",
+        taskId: "flow:fl_fb_1",
+        imageId: "gen_fb_1",
+        url: "https://storage.googleapis.com/el/fb_1.png",
+        costUsd: null,
+      },
+    ]);
+    expect(called).toEqual([
+      { name: "creative_get_flow_run_status", args: { flow_id: "fl_fb_1" } },
+      { name: "creative_get_generations", args: { flow_id: "fl_fb_1", generation_ids: [] } },
+    ]);
+  });
+
+  it("Audit13 Task1: локальная ошибка pollOne (abortBatch=false) не вызывает onBackoff для всей группы и не прерывает остальные задачи", async () => {
+    const fetchStub: typeof fetch = async (_url, init) => {
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+      if (rpc.method === "initialize") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-03-26" } }), {
+          status: 200,
+          headers: { "content-type": "application/json", "mcp-session-id": "s-local-err" },
+        });
+      }
+      if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (rpc.method === "tools/list") {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { tools: [{ name: "creative_get_flow_run_status" }] } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (rpc.method === "tools/call") {
+        const id = String(rpc.params?.arguments?.flow_run_id ?? "");
+        if (id === "local_err_2") {
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: "garbled" }] } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: { content: [{ type: "text", text: JSON.stringify({ flow_run_id: id, status: "processing" }) }] },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`unexpected ${rpc.method}`);
+    };
+
+    const provider = createElevenLabsMcpProvider(
+      { mcpUrl: "http://127.0.0.1:19999/api/profiles/p1/mcp", gatewayToken: "adb_mcp_tok" },
+      { fetch: fetchStub, submitGapMinMs: 0, submitGapMaxMs: 0, pollGapMinMs: 0, pollGapMaxMs: 0 },
+    );
+
+    const backoffs: number[] = [];
+    const events = await provider.poll(["ok_1", "local_err_2", "ok_3"], { onBackoff: (ms) => backoffs.push(ms) });
+    expect(events).toEqual([
+      { kind: "processing", taskId: "ok_1" },
+      { kind: "processing", taskId: "ok_3" },
+    ]);
+    expect(backoffs).toEqual([]);
+  });
+
+  it("Audit14A Task1: poll передаёт события в onEvent сразу по мере готовности и вызывает onTaskError с retryAfterMs при локальной ошибке", async () => {
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => (releaseSlow = resolve));
+    let slowStarted!: () => void;
+    const slowStartedPromise = new Promise<void>((resolve) => (slowStarted = resolve));
+
+    const fetchStub: typeof fetch = async (_url, init) => {
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+      if (rpc.method === "initialize") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-03-26" } }), {
+          status: 200,
+          headers: { "content-type": "application/json", "mcp-session-id": "s-stream" },
+        });
+      }
+      if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (rpc.method === "tools/list") {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { tools: [{ name: "creative_get_flow_run_status" }] } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (rpc.method === "tools/call") {
+        const id = String(rpc.params?.arguments?.flow_run_id ?? "");
+        if (id === "ready_1") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      flow_run_id: "ready_1",
+                      status: "completed",
+                      content_url: "https://storage.googleapis.com/el/ready_1.png",
+                      content_mime_type: "image/png",
+                    }),
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (id === "err_2") {
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [{ type: "text", text: "garbled" }] } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (id === "slow_3") {
+          slowStarted();
+          await slowGate;
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: { content: [{ type: "text", text: JSON.stringify({ flow_run_id: "slow_3", status: "processing" }) }] },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+      }
+      throw new Error(`unexpected ${rpc.method}`);
+    };
+
+    const provider = createElevenLabsMcpProvider(
+      { mcpUrl: "http://127.0.0.1:19999/api/profiles/p1/mcp", gatewayToken: "adb_mcp_tok" },
+      { fetch: fetchStub, submitGapMinMs: 0, submitGapMaxMs: 0, pollGapMinMs: 0, pollGapMaxMs: 0 },
+    );
+
+    const streamed: Array<{ kind: string; taskId: string }> = [];
+    const taskErrors: Array<{ taskId: string; retryAfterMs: number }> = [];
+    const backoffs: number[] = [];
+
+    const pollPromise = provider.poll(["ready_1", "err_2", "slow_3"], {
+      onEvent: (ev) => {
+        streamed.push({ kind: ev.kind, taskId: ev.taskId });
+      },
+      onTaskError: (taskId, retryAfterMs) => {
+        taskErrors.push({ taskId, retryAfterMs });
+      },
+      onBackoff: (ms) => backoffs.push(ms),
+    });
+
+    try {
+      // Как только начался запрос slow_3, ready_1 и err_2 уже должны были пройти через колбэки!
+      await slowStartedPromise;
+      expect(streamed).toEqual([{ kind: "image", taskId: "ready_1" }]);
+      expect(taskErrors).toEqual([{ taskId: "err_2", retryAfterMs: 5_000 }]);
+      expect(backoffs).toEqual([]);
+    } finally {
+      releaseSlow();
+    }
+
+    const events = await pollPromise;
+    expect(streamed).toEqual([
+      { kind: "image", taskId: "ready_1" },
+      { kind: "processing", taskId: "slow_3" },
+    ]);
+    expect(events.map((e) => e.taskId)).toEqual(["ready_1", "slow_3"]);
+  });
+
+  it("Audit14A Task3 (astra#2): flow:<id> со статусом completed без URL и generation_ids выставляет needsGenerations и добирает результат через getGenerations", async () => {
+    // 1. Юнит-проверка parseStatusToolResult
+    const flowOnly = parseStatusToolResult(
+      { content: [{ type: "text", text: JSON.stringify({ flow_id: "fl_done_no_url", status: "completed", credits_used: 300 }) }] },
+      "flow:fl_done_no_url",
+      "image",
+    );
+    expect(flowOnly.needsGenerations).toEqual({ flowId: "fl_done_no_url", generationIds: [] });
+    expect(flowOnly.actualProviderCredits).toBe(300);
+
+    // С явной сессией или обычным ID — без generation_ids в needsGenerations не идём
+    const withSession = parseStatusToolResult(
+      { content: [{ type: "text", text: JSON.stringify({ flow_id: "fl_done_no_url", session_id: "sess_1", status: "completed" }) }] },
+      "flow:fl_done_no_url:sess_1",
+      "image",
+    );
+    expect(withSession.needsGenerations).toBeUndefined();
+    expect(withSession.event?.kind).toBe("failed");
+
+    const plainId = parseStatusToolResult(
+      { content: [{ type: "text", text: JSON.stringify({ flow_run_id: "run_1", status: "completed" }) }] },
+      "run_1",
+      "image",
+    );
+    expect(plainId.needsGenerations).toBeUndefined();
+    expect(plainId.event?.kind).toBe("failed");
+
+    // 2. Сквозной pollOne через адаптер: status вернул completed без URL → адаптер вызывает creative_get_generations
+    const called: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const reportedCredits: Array<{ taskId: string; credits: number }> = [];
+    const fetchStub: typeof fetch = async (_url, init) => {
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+      if (rpc.method === "initialize") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { protocolVersion: "2025-03-26" } }), {
+          status: 200,
+          headers: { "content-type": "application/json", "mcp-session-id": "s-flow-done" },
+        });
+      }
+      if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+      if (rpc.method === "tools/list") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              tools: [
+                {
+                  name: "creative_get_flow_run_status",
+                  inputSchema: { type: "object", properties: { flow_id: { type: "string" }, session_ids: { type: "array" } }, required: ["flow_id"] },
+                },
+                {
+                  name: "creative_get_generations",
+                  inputSchema: { type: "object", properties: { flow_id: { type: "string" }, generation_ids: { type: "array" } }, required: ["flow_id", "generation_ids"] },
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (rpc.method === "tools/call") {
+        const name = String(rpc.params?.name ?? "");
+        const args = (rpc.params?.arguments ?? {}) as Record<string, unknown>;
+        called.push({ name, args });
+        if (name === "creative_get_flow_run_status") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify({ flow_id: "fl_done_no_url", status: "completed", credits_used: 300 }) }],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (name === "creative_get_generations") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      generations: [
+                        {
+                          generation_id: "gen_from_flow_1",
+                          status: "completed",
+                          full_res_url: "https://storage.googleapis.com/el/from_flow_1.png",
+                          mime_type: "image/png",
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+      }
+      throw new Error(`unexpected ${rpc.method}`);
+    };
+
+    const provider = createElevenLabsMcpProvider(
+      { mcpUrl: "http://127.0.0.1:19999/api/profiles/p1/mcp", gatewayToken: "adb_mcp_tok" },
+      { fetch: fetchStub, submitGapMinMs: 0, submitGapMaxMs: 0, pollGapMinMs: 0, pollGapMaxMs: 0 },
+    );
+
+    const events = await provider.poll(["flow:fl_done_no_url"], {
+      kinds: new Map([["flow:fl_done_no_url", "image"]]),
+      onActualProviderCredits: (taskId, credits) => reportedCredits.push({ taskId, credits }),
+    });
+    expect(events).toEqual([
+      {
+        kind: "image",
+        taskId: "flow:fl_done_no_url",
+        imageId: "gen_from_flow_1",
+        url: "https://storage.googleapis.com/el/from_flow_1.png",
+        costUsd: null,
+      },
+    ]);
+    expect(called).toEqual([
+      { name: "creative_get_flow_run_status", args: { flow_id: "fl_done_no_url" } },
+      { name: "creative_get_generations", args: { flow_id: "fl_done_no_url", generation_ids: [] } },
+    ]);
+    expect(reportedCredits).toEqual([{ taskId: "flow:fl_done_no_url", credits: 300 }]);
+  });
+
+  it("Audit14A Task3 (astra#3): parseSubmitToolResult принимает готовый JSON с content_url без ID как mcp-sync:<taskId>", () => {
+    const task: ImageTask = {
+      taskId: "g-sync:0:1",
+      modelId: "gpt-image-2.5-flare",
+      prompt: "кот",
+      resolution: "1K",
+      aspect: "1:1",
+      count: 1,
+      references: [],
+    };
+    const withStatus = parseSubmitToolResult(
+      {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              status: "completed",
+              content_url: "https://storage.googleapis.com/el/no_id_1.png",
+              content_mime_type: "image/png",
+              credits_used: 150,
+            }),
+          },
+        ],
+      },
+      task,
+    );
+    expect(withStatus).toEqual({
+      kind: "accepted",
+      externalId: "mcp-sync:g-sync:0:1",
+      immediateEvent: {
+        kind: "image",
+        taskId: "mcp-sync:g-sync:0:1",
+        imageId: "mcp-sync:g-sync:0:1",
+        url: "https://storage.googleapis.com/el/no_id_1.png",
+        costUsd: null,
+      },
+      actualProviderCredits: 150,
+    });
+
+    const withoutStatus = parseSubmitToolResult(
+      {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              content_url: "https://storage.googleapis.com/el/no_id_2.png",
+            }),
+          },
+        ],
+      },
+      task,
+    );
+    expect(withoutStatus).toEqual({
+      kind: "accepted",
+      externalId: "mcp-sync:g-sync:0:1",
+      immediateEvent: {
+        kind: "image",
+        taskId: "mcp-sync:g-sync:0:1",
+        imageId: "mcp-sync:g-sync:0:1",
+        url: "https://storage.googleapis.com/el/no_id_2.png",
+        costUsd: null,
+      },
+    });
+
+    // Если передан fallbackFlowId, используем flow:<id> вместо mcp-sync
+    const withFallbackFlow = parseSubmitToolResult(
+      {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              status: "completed",
+              content_url: "https://storage.googleapis.com/el/flow_sync.png",
+              content_mime_type: "image/png",
+            }),
+          },
+        ],
+      },
+      task,
+      "fl_ready_1",
+    );
+    expect(withFallbackFlow).toEqual({
+      kind: "accepted",
+      externalId: "flow:fl_ready_1",
+      immediateEvent: {
+        kind: "image",
+        taskId: "flow:fl_ready_1",
+        imageId: "flow:fl_ready_1",
+        url: "https://storage.googleapis.com/el/flow_sync.png",
+        costUsd: null,
+      },
+    });
   });
 });

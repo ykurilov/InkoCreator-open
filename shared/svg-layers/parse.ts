@@ -46,13 +46,13 @@ export function parseSvg(text: string): SvgElement | null {
     if (text.startsWith("<!--", i)) { const e = text.indexOf("-->", i + 4); i = e < 0 ? n : e + 3; continue; }
     if (text.startsWith("<![CDATA[", i)) { const e = text.indexOf("]]>", i + 9); addText(text.slice(i + 9, e < 0 ? n : e)); i = e < 0 ? n : e + 3; continue; }
     if (text.startsWith("<!", i)) {
-      const close = text.indexOf(">", i);
-      const bracket = text.indexOf("[", i);
-      if (bracket >= 0 && (close < 0 || bracket < close)) {
-        const end = text.indexOf("]", bracket);
-        const after = end < 0 ? -1 : text.indexOf(">", end);
+      let k = i + 2;
+      while (k < n && text[k] !== ">" && text[k] !== "[") k += 1;
+      if (k < n && text[k] === "[") {
+        const end = text.indexOf("]", k + 1);
+        const after = end < 0 ? -1 : text.indexOf(">", end + 1);
         i = after < 0 ? n : after + 1;
-      } else i = close < 0 ? n : close + 1;
+      } else i = k >= n ? n : k + 1;
       continue;
     }
     if (text.startsWith("<?", i)) { const e = text.indexOf("?>", i + 2); i = e < 0 ? n : e + 2; continue; }
@@ -60,12 +60,12 @@ export function parseSvg(text: string): SvgElement | null {
       const e = text.indexOf(">", i);
       const name = text.slice(i + 2, e < 0 ? n : e).trim();
       i = e < 0 ? n : e + 1;
-      for (let k = stack.length - 1; k > 0; k -= 1) if (stack[k]!.name === name) { stack.length = k; break; }
+      if (name) for (let k = stack.length - 1; k > 0; k -= 1) if (stack[k]!.name === name) { stack.length = k; break; }
       continue;
     }
 
     let j = i + 1;
-    while (j < n && !/[\s/>]/.test(text[j]!)) j += 1;
+    while (j < n && !isSpace(text[j]!) && text[j] !== "/" && text[j] !== ">") j += 1;
     const name = text.slice(i + 1, j);
     if (!name) { addText("<"); i += 1; continue; }
     const attrs: [string, string][] = [];
@@ -74,11 +74,12 @@ export function parseSvg(text: string): SvgElement | null {
     let closed = false;
     while (j < n) {
       j = skip(j);
+      if (j >= n) break;
       if (text[j] === ">") { j += 1; closed = true; break; }
       if (text[j] === "/" && text[j + 1] === ">") { j += 2; selfClosing = closed = true; break; }
       if (text[j] === "/") { j += 1; continue; }
       let k = j;
-      while (k < n && !/[\s=/>]/.test(text[k]!)) k += 1;
+      while (k < n && !isSpace(text[k]!) && text[k] !== "=" && text[k] !== "/" && text[k] !== ">") k += 1;
       const attrName = text.slice(j, k);
       j = skip(k);
       let value = "";

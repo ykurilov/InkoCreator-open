@@ -19,6 +19,7 @@ import type { AppDeps } from "../deps.ts";
 import { feedItemsOfGeneration, toFeedItem } from "../feed/index.ts";
 import { HttpError, invalid } from "../http/errors.ts";
 import { CLIENT_BLOCK_MESSAGES, launchAccessFor, type ClientAccess } from "../key-sets/client-access.ts";
+import { isMcpStatusReady } from "../key-sets/registry.ts";
 import * as references from "../references/index.ts";
 import { DEFAULT_PRICE_MARKUP, toServiceSettings, type ServiceSettings } from "../service-settings/index.ts";
 import { assertRoomForWorks, lockActiveWorks } from "./active-limit.ts";
@@ -36,7 +37,7 @@ type KeySetLaunchRow = {
 function accessFromKeySetRow(row: KeySetLaunchRow, settings: ServiceSettings, fake: boolean): ProviderAccess {
   if (fake) return { fake: true, elevenlabs: { prices: settings.elevenlabsPrices } };
   const mcpReady =
-    row.elevenlabsMcpLastStatus !== "pending" &&
+    isMcpStatusReady(row.elevenlabsMcpLastStatus) &&
     Boolean(row.elevenlabsMcpUrl && row.elevenlabsMcpToken);
   return mcpReady ? { elevenlabs: { prices: settings.elevenlabsPrices } } : {};
 }

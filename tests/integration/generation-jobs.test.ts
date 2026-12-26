@@ -9,7 +9,7 @@ import { withTransaction } from "@server/db/client";
 import { creditOperations, editSaves, generations, keySets, providerTasks, results, users } from "@server/db/schema";
 import { acceptProviderEvents, failGeneration, fetchImage, IMAGE_FILE_ATTEMPTS } from "@server/generation/accept";
 import * as generationModule from "@server/generation/index";
-import { claimQueued, createGenerationJobs, type PollTiming } from "@server/generation/jobs";
+import { claimQueued, createGenerationJobs, LOST_TASK_GRACE_MS, LOST_TASK_MISSES, SUBMIT_BATCH_LIMIT, type PollTiming } from "@server/generation/jobs";
 import type { KeySetRegistry } from "@server/key-sets/registry";
 import { cipherOf, sealMcpToken } from "@server/key-sets/repo";
 import { createFakeProvider } from "@server/providers/fake";
@@ -55,8 +55,8 @@ afterEach(async () => {
   // Незаконченные генерации прошлого теста не должны попадать в опрос следующего.
   await testDb.current.db
     .update(generations)
-    .set({ status: "failed" })
-    .where(inArray(generations.status, ["queued", "submitting", "running"]));
+    .set({ status: "failed", lateWatchUntil: null })
+    .where(inArray(generations.status, ["queued", "submitting", "running", "failed", "partial"]));
 });
 
 type Fake = ReturnType<typeof createFakeProvider>;
@@ -1238,5 +1238,358 @@ describe("сбои и перезапуск", () => {
     const delays = timers.pending().map((p) => p.inMs);
     expect(delays.length).toBeGreaterThan(0);
     expect(Math.min(...delays)).toBeGreaterThanOrEqual(60_000);
+  });
+
+  it("Audit13 Task1: локальная ошибка ProviderPollError (abortBatch=false) у submitting-задачи не блокирует pollRunning для готовой running-задачи того же набора", async () => {
+    const t = await setup({
+      timeoutMs: 120_000,
+      wrap: (fake) => ({
+        ...fake,
+        poll: async (ids, options) => {
+          if (ids.includes("flow:stuck-submit-1")) {
+            throw new ProviderPollError("local parse error", 60_000, false);
+          }
+          return fake.poll(ids, options);
+        },
+      }),
+    });
+
+    // 1. Запускаем обычную running-задачу в том же наборе
+    const { id: runningId } = await t.launch({ prompt: "здоровая работа", count: 1 });
+    t.jobs.kick();
+    await t.jobs.idle();
+    expect((await t.generation(runningId)).status).toBe("running");
+
+    // 2. В том же наборе есть зависшая submitting-задача с externalId, чей опрос падает локальной ошибкой (abortBatch=false)
+    const { id: stuckId } = await t.launch({ prompt: "зависшая отправка", count: 1 });
+    const staleAt = new Date(t.clock.ms() - 120_000);
+    await t.db.update(generations).set({ status: "submitting", submittedAt: staleAt }).where(eq(generations.id, stuckId));
+    await t.db.insert(providerTasks).values({
+      id: newId(),
+      generationId: stuckId,
+      provider: "elevenlabs",
+      attempt: 1,
+      variantIndex: null,
+      idempotencyKey: `${stuckId}:all:1`,
+      externalId: "flow:stuck-submit-1",
+      status: "submitting",
+      submittedAt: staleAt,
+    });
+
+    // Один шаг опроса: verifySubmitting получает abortBatch=false по stuckId,
+    // но НЕ ставит групповой backoff → pollRunning тут же забирает готовую runningId!
+    t.clock.advance(2_000);
+    await t.step();
+
+    expect((await t.generation(runningId)).status).toBe("completed");
+    expect((await t.generation(stuckId)).status).toBe("submitting");
+  });
+
+  it("Audit13 Task3(а): единичный unknown_task по flow:<id> при uncertainSubmit=fail не возвращает задачу в queued и не делает повторную отправку", async () => {
+    let submitCalls = 0;
+    let pollCalls = 0;
+    const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    const t = await setup({
+      timeoutMs: 10 * 60_000,
+      wrap: (fake) => ({
+        ...fake,
+        taskIds: "theirs",
+        uncertainSubmit: "fail",
+        submit: async (_task, options) => {
+          submitCalls += 1;
+          await options?.onExternalId?.("flow:fl_delayed_1");
+          throw new Error("socket hang up after runFlowNodes");
+        },
+        poll: async (ids) => {
+          pollCalls += 1;
+          if (pollCalls === 1) {
+            return ids.map((taskId) => ({ kind: "unknown_task" as const, taskId }));
+          }
+          return ids.map((taskId) => ({
+            kind: "image" as const,
+            taskId,
+            imageId: "img_delayed_1",
+            url: `data:image/png;base64,${pngBase64}`,
+            costUsd: null,
+          }));
+        },
+      }),
+    });
+
+    const { id } = await t.launch({ count: 1 });
+    t.jobs.kick();
+    await t.jobs.idle();
+
+    expect(submitCalls).toBe(1);
+    expect((await t.generation(id)).status).toBe("submitting");
+
+    // 1-й опрос verifySubmitting: получил unknown_task → задача НЕ возвращена в queued и не переотправлена
+    await t.step();
+    expect(pollCalls).toBe(1);
+    expect(submitCalls).toBe(1);
+    expect((await t.generation(id)).status).toBe("submitting");
+
+    // 2-й опрос verifySubmitting: поставщик отдал готовую картинку → completed без двойного запуска!
+    await t.step();
+    expect(pollCalls).toBe(2);
+    expect(submitCalls).toBe(1);
+    expect((await t.generation(id)).status).toBe("completed");
+    expect(await t.refunds(id)).toHaveLength(0);
+  });
+
+  it("Audit13 Task3(б): устойчиво отсутствующий flow:<id> при uncertainSubmit=fail после grace закрывается ошибкой с возвратом, не вися до дедлайна", async () => {
+    let submitCalls = 0;
+    let pollCalls = 0;
+    const t = await setup({
+      timeoutMs: 45 * 60_000,
+      wrap: (fake) => ({
+        ...fake,
+        taskIds: "theirs",
+        uncertainSubmit: "fail",
+        submit: async (_task, options) => {
+          submitCalls += 1;
+          await options?.onExternalId?.("flow:fl_ghost_1");
+          throw new Error("502 before flow started");
+        },
+        poll: async (ids) => {
+          pollCalls += 1;
+          return ids.map((taskId) => ({ kind: "unknown_task" as const, taskId }));
+        },
+      }),
+    });
+
+    const startedAt = t.clock.ms();
+    const { id } = await t.launch({ count: 1 });
+    t.jobs.kick();
+    await t.jobs.idle();
+
+    for (let i = 0; i < 60 && (await t.generation(id)).status === "submitting"; i++) {
+      expect(await t.step()).not.toBeNull();
+    }
+
+    const elapsed = t.clock.ms() - startedAt;
+    expect(submitCalls).toBe(1);
+    expect(pollCalls).toBeGreaterThanOrEqual(LOST_TASK_MISSES);
+    expect(elapsed).toBeGreaterThanOrEqual(LOST_TASK_GRACE_MS);
+    expect(elapsed).toBeLessThan(10 * 60_000);
+    expect(await t.generation(id)).toMatchObject({ status: "failed", errorCode: "provider_unavailable" });
+    expect(await t.refunds(id)).toHaveLength(1);
+    expect(await t.balance()).toBe(START_BALANCE);
+  });
+
+  it("Audit13 Task5: 200 отложенных queued-генераций не блокируют отправку 201-й готовой задачи", async () => {
+    const t = await setup({ timeoutMs: 300_000 });
+    const session = await loginAs(t.db, { balance: 100_000 });
+    const baseMs = t.clock.ms() - 60_000;
+    const retryAfterAt = new Date(t.clock.ms() + 180_000).toISOString();
+    const deadlineAt = new Date(t.clock.ms() + 300_000);
+
+    // Засеваем ровно SUBMIT_BATCH_LIMIT (200) отложенных задач в queued (старше нашей 201-й)
+    const deferredRows = Array.from({ length: SUBMIT_BATCH_LIMIT }, (_, i) => ({
+      id: newId(),
+      providerTaskId: newProviderTaskId(),
+      provider: "elevenlabs" as const,
+      userId: session.user.id,
+      clientId: newId(),
+      prompt: `deferred-${i}`,
+      modelId: "gpt-image-2.5-flare",
+      params: { resolution: "1K", aspect: "1:1", width: 1024, height: 1024, retryAfterAt },
+      count: 1,
+      pricePerImage: 10,
+      priceTotal: 10,
+      priceVersion: "test",
+      status: "queued" as const,
+      deadlineAt,
+      createdAt: new Date(baseMs + i),
+    }));
+    await t.db.insert(generations).values(deferredRows);
+
+    // 201-я готовая задача — должна отправиться сразу в этом же submitPass!
+    const { id: readyId } = await t.launch({ prompt: "201-я готовая задача", count: 1 });
+
+    t.jobs.kick();
+    await t.jobs.idle();
+
+    expect(["submitting", "running", "completed"]).toContain((await t.generation(readyId)).status);
+    expect(t.fake.submitted.some((task) => task.prompt === "201-я готовая задача")).toBe(true);
+  });
+
+  it("Audit14A Task1 (helium#1): при частичном успехе в pollRunning индивидуальный retryAfterMs из onTaskError не перетирается меньшим pollInterval", async () => {
+    const polledBatches: string[][] = [];
+    let pollCalls = 0;
+    const t = await setup({
+      timeoutMs: 120_000,
+      pollTiming: { firstMs: 2_000, stepMs: 0, maxMs: 2_000, videoFastMs: 2_000 },
+      wrap: (fake) => ({
+        ...fake,
+        minPollIntervalMs: 2_000,
+        poll: async (ids, options) => {
+          pollCalls += 1;
+          polledBatches.push([...ids]);
+          if (pollCalls === 1) {
+            const [firstId, secondId] = ids;
+            const evFirst = { kind: "processing" as const, taskId: firstId! };
+            await options?.onEvent?.(evFirst);
+            options?.onTaskError?.(secondId!, 20_000);
+            return [evFirst];
+          }
+          return fake.poll(ids, options);
+        },
+      }),
+    });
+
+    const a = await t.launch({ prompt: "[fake:hang] a", count: 1 });
+    const b = await t.launch({ prompt: "[fake:hang] b", count: 1 });
+    t.jobs.kick();
+    await t.jobs.idle();
+
+    const extA = (await t.generation(a.id)).providerTaskId;
+    const extB = (await t.generation(b.id)).providerTaskId;
+
+    // 1-й опрос на t=2с: обе задачи в пачке; первая — processing, вторая — onTaskError(20_000)
+    await t.step();
+    expect(polledBatches).toHaveLength(1);
+    const firstBatch = polledBatches[0]!;
+    expect(new Set(firstBatch)).toEqual(new Set([extA, extB]));
+    const okExt = firstBatch[0]!;
+    const errExt = firstBatch[1]!;
+
+    // Через +2с (t=4с): опрашивается только okExt; errExt ждёт свои 20с!
+    await t.step();
+    expect(polledBatches).toHaveLength(2);
+    expect(polledBatches[1]).toEqual([okExt]);
+
+    // Сдвигаемся за +20с: теперь errExt снова попадает в опрос
+    t.clock.advance(20_000);
+    await t.step();
+    expect(polledBatches.at(-1)).toContain(errExt);
+  });
+
+  it("Audit14A Task1 (helium#2): в verifySubmitting при локальной ошибке всех задач каждая получает свой retryAfterMs из onTaskError", async () => {
+    const polledBatches: string[][] = [];
+    const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    let pollCalls = 0;
+    const t = await setup({
+      timeoutMs: 120_000,
+      pollTiming: { firstMs: 2_000, stepMs: 0, maxMs: 2_000, videoFastMs: 2_000 },
+      wrap: (fake) => ({
+        ...fake,
+        taskIds: "theirs",
+        uncertainSubmit: "fail",
+        poll: async (ids, options) => {
+          pollCalls += 1;
+          polledBatches.push([...ids]);
+          if (pollCalls === 1) {
+            // A просит 30с, B просит 5с; poll бросает firstError с 30с
+            options?.onTaskError?.("flow:sub-a", 30_000);
+            options?.onTaskError?.("flow:sub-b", 5_000);
+            throw new ProviderPollError("err A", 30_000, false);
+          }
+          return ids.map((taskId) => ({
+            kind: "image" as const,
+            taskId,
+            imageId: `img_${taskId}`,
+            url: `data:image/png;base64,${pngBase64}`,
+            costUsd: null,
+          }));
+        },
+      }),
+    });
+
+    const a = await t.launch({ prompt: "sub A", count: 1 });
+    const b = await t.launch({ prompt: "sub B", count: 1 });
+    const staleAt = new Date(t.clock.ms() - 120_000);
+    await t.db.update(generations).set({ status: "submitting", submittedAt: staleAt }).where(inArray(generations.id, [a.id, b.id]));
+    await t.db.insert(providerTasks).values([
+      {
+        id: newId(),
+        generationId: a.id,
+        provider: "elevenlabs",
+        attempt: 1,
+        variantIndex: null,
+        idempotencyKey: `${a.id}:all:1`,
+        externalId: "flow:sub-a",
+        status: "submitting",
+        submittedAt: staleAt,
+      },
+      {
+        id: newId(),
+        generationId: b.id,
+        provider: "elevenlabs",
+        attempt: 1,
+        variantIndex: null,
+        idempotencyKey: `${b.id}:all:1`,
+        externalId: "flow:sub-b",
+        status: "submitting",
+        submittedAt: staleAt,
+      },
+    ]);
+
+    await t.jobs.start();
+    await t.jobs.idle();
+    // start() → recover() → verifySubmitting() вызвал poll #1: A отложена на 30с, B на 5с
+    expect(polledBatches).toHaveLength(1);
+    expect(new Set(polledBatches[0])).toEqual(new Set(["flow:sub-a", "flow:sub-b"]));
+
+    // Через 6с (меньше 30с, больше 5с) крутим тики — B должна опроситься и завершиться, а A ещё ждёт 30с!
+    for (let i = 0; i < 4; i++) await t.step();
+    expect((await t.generation(b.id)).status).toBe("completed");
+    expect((await t.generation(a.id)).status).toBe("submitting");
+    expect(polledBatches.slice(1).every((batch) => !batch.includes("flow:sub-a"))).toBe(true);
+    expect(polledBatches.slice(1).some((batch) => batch.includes("flow:sub-b"))).toBe(true);
+  });
+
+  it("Audit14A Task2 (astra#5): pollingNow не запускает повторный параллельный опрос задачи во время долгого poll, но опрашивает новую задачу", async () => {
+    const polledBatches: string[][] = [];
+    let releaseFirstPoll!: () => void;
+    const firstPollGate = new Promise<void>((resolve) => (releaseFirstPoll = resolve));
+    let firstPollEntered!: () => void;
+    const firstPollEnteredPromise = new Promise<void>((resolve) => (firstPollEntered = resolve));
+    let firstPoll = true;
+
+    const t = await setup({
+      timeoutMs: 120_000,
+      pollTiming: { firstMs: 1_000, stepMs: 0, maxMs: 1_000, videoFastMs: 1_000 },
+      wrap: (fake) => ({
+        ...fake,
+        poll: async (ids, options) => {
+          polledBatches.push([...ids]);
+          if (firstPoll) {
+            firstPoll = false;
+            firstPollEntered();
+            await firstPollGate;
+          }
+          return fake.poll(ids, options);
+        },
+      }),
+    });
+
+    const a = await t.launch({ prompt: "медленный опрос А", count: 1 });
+    t.jobs.kick();
+    await t.jobs.idle();
+    const extA = (await t.generation(a.id)).providerTaskId;
+
+    // 1-й проход опроса захватывает А и зависает на firstPollGate
+    try {
+      t.timers.fireNext();
+      await firstPollEnteredPromise;
+      expect(polledBatches).toEqual([[extA]]);
+
+      // Пока 1-й проход ещё держит А, приходит новая задача Б → sendOne ставит новый таймер опроса
+      const b = await t.launch({ prompt: "новая задача Б", count: 1 });
+      t.jobs.kick();
+      await expect.poll(async () => (await t.generation(b.id)).status).toBe("running");
+      const extB = (await t.generation(b.id)).providerTaskId;
+
+      // Срабатывает таймер опроса во время активного 1-го прохода → 2-й проход опрашивает ТОЛЬКО Б, не дублируя А!
+      t.timers.fireNext();
+      await expect.poll(async () => (await t.generation(b.id)).status).toBe("completed");
+      expect(polledBatches).toEqual([[extA], [extB]]);
+    } finally {
+      // Отпускаем 1-й проход — А спокойно завершается
+      releaseFirstPoll();
+      await t.jobs.idle();
+    }
+    expect((await t.generation(a.id)).status).toBe("completed");
   });
 });

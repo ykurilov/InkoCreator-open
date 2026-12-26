@@ -33,10 +33,11 @@ use tokio_util::sync::CancellationToken;
 use crate::apostate_profile::build_linux_apostate_profile_b64;
 use crate::cdp::{
     capture_fingerprint_via_cdp, fetch_cdp_version, graceful_browser_close,
-    spawn_window_fit_watcher, wait_for_cdp_ready, CdpError,
+    spawn_geolocation_watcher, spawn_window_fit_watcher, wait_for_cdp_ready, CdpError,
 };
 use crate::fingerprint::{
     compute_persona_digest, compute_window_size, evaluate_attestation, generate_stealth_extension,
+    geolocation_for_timezone,
 };
 use crate::locale;
 use crate::models::{
@@ -49,12 +50,13 @@ use crate::prefs::{
     prepare_profile_preferences,
 };
 use crate::process::{
-    canonicalize_or_abs, find_profile_dir_holders, send_sigkill, verify_launch_owner, ProcessInfo,
+    canonicalize_or_abs, find_profile_dir_holders, send_sigkill, verify_launch_owner,
+    verify_launch_owner_preferring_pid, ProcessInfo,
 };
 use crate::profile_id::{resolve_profile_dir, ProfileIdError};
 use crate::proxy::{
-    lookup_exit_geoip, proxy_identity_key, GeoIpCache, GeoIpEndpoints, ProxyRelayHandle,
-    RelayStartError,
+    geoip_cache_key, lookup_exit_geoip, proxy_identity_key, GeoIpCache, GeoIpEndpoints,
+    ProxyRelayHandle, RelayStartError,
 };
 use crate::runtime::{
     compute_file_sha256, extract_chromium_major, resolve_active_runtime, RuntimeError,
@@ -72,6 +74,7 @@ const CDP_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(12);
 const TEARDOWN_KILL_TIMEOUT: Duration = Duration::from_secs(4);
 const GEOIP_LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
+const GEOIP_FRESHNESS_TTL_MS: i64 = 6 * 60 * 60 * 1000;
 const DISK_CACHE_SIZE_BYTES: u64 = 20_971_520; // 20 MiB
 const EXISTING_CDP_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
 
@@ -233,7 +236,18 @@ pub fn geoip_fallback_warning(geoip_attempted: bool, geoip_succeeded: bool) -> O
     }
 }
 
+fn is_geoip_check_stale(check: Option<&ProxyCheckResult>, now_ms: i64) -> bool {
+    match check {
+        Some(c) if c.checked_at > 0 => now_ms.saturating_sub(c.checked_at) > GEOIP_FRESHNESS_TTL_MS,
+        _ => true,
+    }
+}
+
 pub fn should_auto_sync_geoip(profile: &Profile, options: &LaunchOptions) -> bool {
+    should_auto_sync_geoip_at(profile, options, Utc::now().timestamp_millis())
+}
+
+fn should_auto_sync_geoip_at(profile: &Profile, options: &LaunchOptions, now_ms: i64) -> bool {
     let Some(ref proxy) = profile.proxy else {
         return false;
     };
@@ -257,6 +271,10 @@ pub fn should_auto_sync_geoip(profile: &Profile, options: &LaunchOptions) -> boo
         return true;
     }
 
+    if is_geoip_check_stale(profile.last_proxy_check.as_ref(), now_ms) {
+        return true;
+    }
+
     let has_geo_timezone = profile
         .last_proxy_check
         .as_ref()
@@ -268,6 +286,22 @@ pub fn should_auto_sync_geoip(profile: &Profile, options: &LaunchOptions) -> boo
     !profile.fingerprint.timezone_manual && !has_geo_timezone
 }
 
+/// Browser-facing loopback relay configuration passed to [`build_chromium_command_spec_for_os`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayBrowserSpec<'a> {
+    pub proxy_url: &'a str,
+    pub supports_udp: bool,
+}
+
+/// Returns `true` only when the relay uses native SOCKS5 AND a previous proxy check explicitly
+/// confirmed working UDP forwarding (`udp_supported == Some(true)`).
+pub fn effective_relay_supports_udp(
+    relay_supports_udp: bool,
+    last_check: Option<&ProxyCheckResult>,
+) -> bool {
+    relay_supports_udp && matches!(last_check.and_then(|c| c.udp_supported), Some(true))
+}
+
 /// Builds the Chromium command spec for the current host OS.
 #[allow(clippy::too_many_arguments)]
 pub fn build_chromium_command_spec(
@@ -275,7 +309,7 @@ pub fn build_chromium_command_spec(
     profile: &Profile,
     user_data_dir: &Path,
     debug_port: u16,
-    relay_port: Option<u16>,
+    relay_browser: Option<RelayBrowserSpec<'_>>,
     extension_dirs: &[PathBuf],
     headless: bool,
     has_session: bool,
@@ -287,7 +321,7 @@ pub fn build_chromium_command_spec(
         profile,
         user_data_dir,
         debug_port,
-        relay_port,
+        relay_browser,
         extension_dirs,
         headless,
         has_session,
@@ -305,7 +339,7 @@ pub fn build_chromium_command_spec_for_os(
     profile: &Profile,
     user_data_dir: &Path,
     debug_port: u16,
-    relay_port: Option<u16>,
+    relay_browser: Option<RelayBrowserSpec<'_>>,
     extension_dirs: &[PathBuf],
     headless: bool,
     has_session: bool,
@@ -393,8 +427,17 @@ pub fn build_chromium_command_spec_for_os(
         args.push("--start-maximized".to_owned());
     }
 
-    if let Some(rp) = relay_port {
-        args.push(format!("--proxy-server=http://127.0.0.1:{rp}"));
+    if let Some(relay_spec) = relay_browser {
+        args.push(format!("--proxy-server={}", relay_spec.proxy_url));
+        // Prevent any external domain DNS resolution outside the proxy relay while still allowing
+        // loopback 127.0.0.1 for local OAuth MCP callbacks (`mcp_oauth.rs`: 127.0.0.1:<port>).
+        // Intentionally DO NOT pass `--proxy-bypass-list=<-loopback>` so Chromium keeps its
+        // standard loopback bypass for 127.0.0.1/localhost OAuth callbacks while SSRF filtering
+        // inside `relay.rs` blocks any proxied attempt to reach local/private/metadata targets.
+        args.push("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_owned());
+        if !relay_spec.supports_udp {
+            args.push("--disable-quic".to_owned());
+        }
     }
 
     if has_session {
@@ -496,6 +539,7 @@ struct RunningProfileHandle {
     relay: Option<ProxyRelayHandle>,
     cancel_token: CancellationToken,
     window_fit_task: Option<tokio::task::JoinHandle<()>>,
+    geo_watcher_task: Option<tokio::task::JoinHandle<()>>,
     exit_watcher_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -503,6 +547,9 @@ impl RunningProfileHandle {
     fn shutdown_aux_tasks(&mut self, abort_exit_watcher: bool) {
         self.cancel_token.cancel();
         if let Some(task) = self.window_fit_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.geo_watcher_task.take() {
             task.abort();
         }
         if let Some(task) = self.exit_watcher_task.take() {
@@ -685,53 +732,189 @@ impl Launcher {
         let settings = self.store.get_settings(&data_dir_str)?;
         let runtime = resolve_active_runtime(&self.data_dir, &settings)?;
 
-        let effective_headless = if profile.keep_open {
-            false
-        } else {
-            options.headless
-        };
-
-        let (relay, exit_ip, launch_warning) = self
-            .start_relay_and_sync_geoip(profile_id, &mut profile, &options)
-            .await?;
-        let relay_port = relay.as_ref().map(ProxyRelayHandle::port);
-
-        let effective_webrtc = effective_webrtc_policy(&profile);
-
-        prepare_profile_preferences(
-            &user_data_dir,
-            effective_webrtc,
-            &profile.fingerprint.languages,
-            true,
-        )?;
-
-        // Built-in MV3 WebRTC privacy shield (and JS noise ONLY on unpatched runtimes).
-        let builtin_ext_dir = user_data_dir.join("_antidebot_stealth");
-        generate_stealth_extension(
-            &builtin_ext_dir,
-            &profile.fingerprint,
-            effective_webrtc,
-            runtime.capabilities.supports_native_fingerprint_flags,
-        )?;
-
-        let extension_dirs = resolve_extension_dirs(&self.store, &profile.extensions, &builtin_ext_dir);
-
         let debug_port = self.allocate_debug_port()?;
         let has_session = has_restorable_session(&user_data_dir);
         let host_cores = host_logical_cores();
+        let builtin_ext_dir = user_data_dir.join("_antidebot_stealth");
 
-        let spec = build_chromium_command_spec(
-            &runtime,
-            &profile,
-            &user_data_dir,
-            debug_port,
-            relay_port,
-            &extension_dirs,
-            effective_headless,
-            has_session,
-            exit_ip.as_deref(),
-            host_cores,
-        );
+        let (relay, launched_proxy, launch_warning, effective_headless, spec) = {
+            let mut prepared = None;
+            for prepare_attempt in 0..2 {
+                let (relay, launched_proxy, exit_ip, launch_warning) = match self
+                    .start_relay_and_sync_geoip(profile_id, &mut profile, &options)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.release_debug_port(debug_port);
+                        return Err(err);
+                    }
+                };
+                let effective_headless = if profile.keep_open {
+                    false
+                } else {
+                    options.headless
+                };
+                let relay_proxy_url = relay.as_ref().map(ProxyRelayHandle::browser_proxy_url);
+                let relay_supports_udp = effective_relay_supports_udp(
+                    relay.as_ref().is_some_and(ProxyRelayHandle::supports_udp),
+                    profile.last_proxy_check.as_ref(),
+                );
+                let relay_browser = relay_proxy_url.as_deref().map(|proxy_url| RelayBrowserSpec {
+                    proxy_url,
+                    supports_udp: relay_supports_udp,
+                });
+
+                let effective_webrtc = effective_webrtc_policy(&profile);
+                let block_geolocation =
+                    relay.is_some() && profile.fingerprint.geolocation.is_none();
+
+                if let Err(err) = prepare_profile_preferences(
+                    &user_data_dir,
+                    effective_webrtc,
+                    &profile.fingerprint.languages,
+                    true,
+                    relay.is_some(),
+                    block_geolocation,
+                ) {
+                    if let Some(r) = relay {
+                        r.close();
+                    }
+                    self.release_debug_port(debug_port);
+                    return Err(LauncherError::Io(err));
+                }
+
+                // Built-in MV3 WebRTC privacy shield (and JS noise ONLY on unpatched runtimes).
+                if let Err(err) = generate_stealth_extension(
+                    &builtin_ext_dir,
+                    &profile.fingerprint,
+                    effective_webrtc,
+                    runtime.capabilities.supports_native_fingerprint_flags,
+                ) {
+                    if let Some(r) = relay {
+                        r.close();
+                    }
+                    self.release_debug_port(debug_port);
+                    return Err(LauncherError::Io(err));
+                }
+
+                let extension_dirs =
+                    resolve_extension_dirs(&self.store, &profile.extensions, &builtin_ext_dir);
+
+                let spec = build_chromium_command_spec(
+                    &runtime,
+                    &profile,
+                    &user_data_dir,
+                    debug_port,
+                    relay_browser,
+                    &extension_dirs,
+                    effective_headless,
+                    has_session,
+                    exit_ip.as_deref(),
+                    host_cores,
+                );
+
+                // Re-read fresh profile from Store right before spawning Chromium so concurrent
+                // proxy, fingerprint, or metadata edits during GeoIP/prep never launch stale config.
+                let fresh = match self.store.get_profile(profile_id) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => {
+                        if let Some(r) = relay {
+                            r.close();
+                        }
+                        self.release_debug_port(debug_port);
+                        return Err(LauncherError::ProfileNotFound(profile_id.to_owned()));
+                    }
+                    Err(err) => {
+                        if let Some(r) = relay {
+                            r.close();
+                        }
+                        self.release_debug_port(debug_port);
+                        return Err(LauncherError::Store(err));
+                    }
+                };
+                if fresh.trashed_at > 0 {
+                    if let Some(r) = relay {
+                        r.close();
+                    }
+                    self.release_debug_port(debug_port);
+                    return Err(LauncherError::ProfileTrashed(profile_id.to_owned()));
+                }
+                if let Some(ref reason) = fresh.proxy_error {
+                    if let Some(r) = relay {
+                        r.close();
+                    }
+                    self.release_debug_port(debug_port);
+                    return Err(LauncherError::ProxyQuarantined {
+                        profile_id: profile_id.to_owned(),
+                        reason: reason.clone(),
+                    });
+                }
+
+                let proxy_changed = fresh.proxy.as_ref().map(proxy_identity_key)
+                    != launched_proxy.as_ref().map(proxy_identity_key);
+                let fp_or_webrtc_changed = fresh.fingerprint != profile.fingerprint
+                    || fresh.webrtc_policy != profile.webrtc_policy;
+                if proxy_changed || fp_or_webrtc_changed {
+                    if let Some(r) = relay {
+                        r.close();
+                    }
+                    if prepare_attempt > 0 {
+                        self.release_debug_port(debug_port);
+                        return Err(LauncherError::LaunchFailed(
+                            PROXY_CHANGED_DURING_LAUNCH_MESSAGE.to_owned(),
+                        ));
+                    }
+                    profile = fresh;
+                    continue;
+                }
+
+                let meta_changed = fresh.name != profile.name
+                    || fresh.keep_open != profile.keep_open
+                    || fresh.extensions != profile.extensions;
+                profile = fresh;
+                let (effective_headless, spec) = if meta_changed {
+                    let effective_headless = if profile.keep_open {
+                        false
+                    } else {
+                        options.headless
+                    };
+                    let extension_dirs = resolve_extension_dirs(
+                        &self.store,
+                        &profile.extensions,
+                        &builtin_ext_dir,
+                    );
+                    let spec = build_chromium_command_spec(
+                        &runtime,
+                        &profile,
+                        &user_data_dir,
+                        debug_port,
+                        relay_browser,
+                        &extension_dirs,
+                        effective_headless,
+                        has_session,
+                        exit_ip.as_deref(),
+                        host_cores,
+                    );
+                    (effective_headless, spec)
+                } else {
+                    (effective_headless, spec)
+                };
+
+                prepared = Some((relay, launched_proxy, launch_warning, effective_headless, spec));
+                break;
+            }
+            match prepared {
+                Some(v) => v,
+                None => {
+                    self.release_debug_port(debug_port);
+                    return Err(LauncherError::LaunchFailed(
+                        PROXY_CHANGED_DURING_LAUNCH_MESSAGE.to_owned(),
+                    ));
+                }
+            }
+        };
+        let relay_port = relay.as_ref().map(ProxyRelayHandle::port);
 
         let binary_sha256 = runtime
             .sha256
@@ -739,7 +922,7 @@ impl Launcher {
             .or_else(|| compute_file_sha256(&spec.program).ok())
             .unwrap_or_default();
         let persona_digest = current_persona_digest(&profile);
-        let persona_json = launch_persona_json(&profile.fingerprint, profile.proxy.as_ref());
+        let persona_json = launch_persona_json(&profile.fingerprint, launched_proxy.as_ref());
         let started_at = Utc::now().timestamp_millis();
 
         let provisional = LaunchRecord {
@@ -847,6 +1030,16 @@ impl Launcher {
             None
         };
 
+        let geo_watcher_task = profile.fingerprint.geolocation.as_ref().map(|geo| {
+            spawn_geolocation_watcher(
+                debug_port,
+                geo.latitude,
+                geo.longitude,
+                geo.accuracy,
+                cancel_token.clone(),
+            )
+        });
+
         let exit_watcher_task = Some(self.spawn_external_exit_watcher(
             profile_id.to_owned(),
             started_at,
@@ -873,6 +1066,7 @@ impl Launcher {
             relay,
             cancel_token,
             window_fit_task,
+            geo_watcher_task,
             exit_watcher_task,
         };
 
@@ -1489,6 +1683,18 @@ impl Launcher {
         } else {
             None
         };
+        let geo_watcher_task = profile_opt
+            .as_ref()
+            .and_then(|prof| prof.fingerprint.geolocation.as_ref())
+            .map(|geo| {
+                spawn_geolocation_watcher(
+                    launch.debug_port,
+                    geo.latitude,
+                    geo.longitude,
+                    geo.accuracy,
+                    cancel_token.clone(),
+                )
+            });
 
         self.reserve_explicit_port(launch.debug_port);
 
@@ -1519,6 +1725,7 @@ impl Launcher {
             relay,
             cancel_token,
             window_fit_task,
+            geo_watcher_task,
             exit_watcher_task,
         };
 
@@ -1536,9 +1743,28 @@ impl Launcher {
         profile_id: &str,
         profile: &mut Profile,
         options: &LaunchOptions,
-    ) -> Result<(Option<ProxyRelayHandle>, Option<String>, Option<String>), LauncherError> {
+    ) -> Result<(Option<ProxyRelayHandle>, Option<ProxySpec>, Option<String>, Option<String>), LauncherError>
+    {
         for attempt in 0..2 {
-            let relay = match profile.proxy {
+            // Always refresh latest profile before binding relay.
+            let latest = self
+                .store
+                .get_profile(profile_id)?
+                .ok_or_else(|| LauncherError::ProfileNotFound(profile_id.to_owned()))?;
+            if latest.trashed_at > 0 {
+                return Err(LauncherError::ProfileTrashed(profile_id.to_owned()));
+            }
+            if let Some(ref reason) = latest.proxy_error {
+                return Err(LauncherError::ProxyQuarantined {
+                    profile_id: profile_id.to_owned(),
+                    reason: reason.clone(),
+                });
+            }
+            *profile = latest;
+
+            let initial_proxy = profile.proxy.clone();
+            let initial_proxy_key = initial_proxy.as_ref().map(proxy_identity_key);
+            let relay = match initial_proxy {
                 Some(ref proxy_spec) => Some(ProxyRelayHandle::start(proxy_spec.clone(), 0).await?),
                 None => None,
             };
@@ -1550,21 +1776,55 @@ impl Launcher {
                 .filter(|ip| !ip.trim().is_empty());
 
             if !should_auto_sync_geoip(profile, options) {
-                return Ok((relay, saved_exit_ip, None));
+                let fresh = match self.store.get_profile(profile_id) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => {
+                        if let Some(r) = relay {
+                            r.close();
+                        }
+                        return Err(LauncherError::ProfileNotFound(profile_id.to_owned()));
+                    }
+                    Err(err) => {
+                        if let Some(r) = relay {
+                            r.close();
+                        }
+                        return Err(LauncherError::Store(err));
+                    }
+                };
+                if fresh.proxy.as_ref().map(proxy_identity_key) != initial_proxy_key {
+                    if let Some(r) = relay {
+                        r.close();
+                    }
+                    if attempt > 0 {
+                        return Err(LauncherError::LaunchFailed(
+                            PROXY_CHANGED_DURING_LAUNCH_MESSAGE.to_owned(),
+                        ));
+                    }
+                    *profile = fresh;
+                    continue;
+                }
+                *profile = fresh;
+                return Ok((relay, initial_proxy, saved_exit_ip, None));
             }
-            let (Some(launch_proxy), Some(relay_handle)) = (profile.proxy.clone(), relay.as_ref())
-            else {
-                return Ok((relay, saved_exit_ip, None));
+            let (Some(launch_proxy), Some(relay_handle)) = (initial_proxy, relay.as_ref()) else {
+                return Ok((relay, None, saved_exit_ip, None));
             };
 
-            let cache_key = proxy_identity_key(&launch_proxy);
+            let base_key = proxy_identity_key(&launch_proxy);
+            let is_rotating = profile.last_proxy_check.as_ref().is_some_and(|c| c.rotating);
+            let cache_key = geoip_cache_key(&base_key, saved_exit_ip.as_deref());
+            let geo_cache_opt: Option<&GeoIpCache> = if is_rotating {
+                None
+            } else {
+                Some(&self.geo_cache)
+            };
             let local_url = relay_handle.local_proxy_url();
             let geo_opt = tokio::time::timeout(
                 GEOIP_LAUNCH_TIMEOUT,
                 lookup_exit_geoip(
                     Some(&local_url),
                     Some(&cache_key),
-                    Some(&self.geo_cache),
+                    geo_cache_opt,
                     &GeoIpEndpoints::default(),
                 ),
             )
@@ -1572,24 +1832,23 @@ impl Launcher {
             .ok()
             .flatten();
 
-            let Some(geo) = geo_opt else {
-                tracing::warn!(
-                    profile_id,
-                    "Auto-GeoIP lookup failed or timed out during launch; continuing with existing timezone"
-                );
-                return Ok((
-                    relay,
-                    saved_exit_ip,
-                    geoip_fallback_warning(true, false),
-                ));
+            let fresh = match self.store.get_profile(profile_id) {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    if let Some(r) = relay {
+                        r.close();
+                    }
+                    return Err(LauncherError::ProfileNotFound(profile_id.to_owned()));
+                }
+                Err(err) => {
+                    if let Some(r) = relay {
+                        r.close();
+                    }
+                    return Err(LauncherError::Store(err));
+                }
             };
 
-            let fresh = self
-                .store
-                .get_profile(profile_id)?
-                .ok_or_else(|| LauncherError::ProfileNotFound(profile_id.to_owned()))?;
-
-            if fresh.proxy.as_ref() != Some(&launch_proxy) {
+            if fresh.proxy.as_ref().map(proxy_identity_key).as_deref() != Some(base_key.as_str()) {
                 if let Some(r) = relay {
                     r.close();
                 }
@@ -1601,11 +1860,29 @@ impl Launcher {
                 *profile = fresh;
                 continue;
             }
-
             *profile = fresh;
+
+            let Some(geo) = geo_opt else {
+                tracing::warn!(
+                    profile_id,
+                    "Auto-GeoIP lookup failed or timed out during launch; continuing with existing timezone"
+                );
+                return Ok((
+                    relay,
+                    Some(launch_proxy),
+                    saved_exit_ip,
+                    geoip_fallback_warning(true, false),
+                ));
+            };
+
             let exit_ip = geo.ip.clone();
-            self.apply_launch_geoip(profile_id, profile, geo, options.sync_geoip);
-            return Ok((relay, Some(exit_ip), geoip_fallback_warning(true, true)));
+            self.apply_launch_geoip(profile_id, profile, &launch_proxy, geo, options.sync_geoip);
+            return Ok((
+                relay,
+                Some(launch_proxy),
+                Some(exit_ip),
+                geoip_fallback_warning(true, true),
+            ));
         }
 
         Err(LauncherError::LaunchFailed(
@@ -1613,10 +1890,88 @@ impl Launcher {
         ))
     }
 
+    fn sync_profile_fingerprint_from_geo(
+        &self,
+        profile_id: &str,
+        profile: &mut Profile,
+        geo: &GeoIpInfo,
+    ) {
+        let mut updated_fp = profile.fingerprint.clone();
+        let mut changed = false;
+
+        if !updated_fp.timezone_manual {
+            let Some(tz) = geo
+                .timezone
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return;
+            };
+            let new_locale =
+                locale::locale_for_country_or_tz(geo.country_code.as_deref(), Some(tz));
+            let new_languages = locale::languages_for_locale(&new_locale);
+            if updated_fp.timezone != tz
+                || updated_fp.locale != new_locale
+                || updated_fp.languages != new_languages
+            {
+                updated_fp.timezone = tz.to_owned();
+                updated_fp.locale = new_locale;
+                updated_fp.languages = new_languages;
+                changed = true;
+            }
+
+            let geo_is_manual = updated_fp.geolocation.as_ref().is_some_and(|g| g.manual);
+            if !geo_is_manual {
+                if let Some((latitude, longitude)) = geo
+                    .latitude
+                    .zip(geo.longitude)
+                    .or_else(|| locale::approx_coordinates_for_timezone(tz))
+                {
+                    let next_geo = Some(GeolocationConfig {
+                        latitude,
+                        longitude,
+                        accuracy: 100.0,
+                        manual: false,
+                    });
+                    if updated_fp.geolocation != next_geo {
+                        updated_fp.geolocation = next_geo;
+                        changed = true;
+                    }
+                }
+            }
+        } else if !updated_fp.geolocation.as_ref().is_some_and(|g| g.manual) {
+            // Manual timezone: NEVER pull proxy country coordinates; keep auto-geolocation
+            // aligned with the manually selected timezone.
+            if let Some(next_geo) =
+                geolocation_for_timezone(updated_fp.seed, &updated_fp.timezone)
+            {
+                let next_geo = Some(next_geo);
+                if updated_fp.geolocation != next_geo {
+                    updated_fp.geolocation = next_geo;
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            if let Ok(updated) = self.store.update_profile(
+                profile_id,
+                ProfileUpdateInput {
+                    fingerprint: Some(updated_fp),
+                    ..ProfileUpdateInput::default()
+                },
+            ) {
+                *profile = updated;
+            }
+        }
+    }
+
     fn apply_launch_geoip(
         &self,
         profile_id: &str,
         profile: &mut Profile,
+        launch_proxy: &ProxySpec,
         mut geo: GeoIpInfo,
         explicit_sync: bool,
     ) {
@@ -1633,50 +1988,7 @@ impl Launcher {
             ));
         }
 
-        if !profile.fingerprint.timezone_manual {
-            if let Some(tz) = geo
-                .timezone
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let mut updated_fp = profile.fingerprint.clone();
-                updated_fp.timezone = tz.to_owned();
-                let new_locale =
-                    locale::locale_for_country_or_tz(geo.country_code.as_deref(), Some(tz));
-                updated_fp.locale = new_locale.clone();
-                updated_fp.languages = locale::languages_for_locale(&new_locale);
-
-                let geo_is_manual = updated_fp.geolocation.as_ref().is_some_and(|g| g.manual);
-                if !geo_is_manual {
-                    if let (Some(lat), Some(lon)) = (geo.latitude, geo.longitude) {
-                        updated_fp.geolocation = Some(GeolocationConfig {
-                            latitude: lat,
-                            longitude: lon,
-                            accuracy: 100.0,
-                            manual: false,
-                        });
-                    } else if let Some((lat, lon)) = locale::approx_coordinates_for_timezone(tz) {
-                        updated_fp.geolocation = Some(GeolocationConfig {
-                            latitude: lat,
-                            longitude: lon,
-                            accuracy: 100.0,
-                            manual: false,
-                        });
-                    }
-                }
-
-                if let Ok(updated) = self.store.update_profile(
-                    profile_id,
-                    ProfileUpdateInput {
-                        fingerprint: Some(updated_fp),
-                        ..ProfileUpdateInput::default()
-                    },
-                ) {
-                    *profile = updated;
-                }
-            }
-        }
+        self.sync_profile_fingerprint_from_geo(profile_id, profile, &geo);
 
         let previous = profile.last_proxy_check.as_ref();
         let rotating = previous.is_some_and(|c| c.rotating);
@@ -1697,7 +2009,8 @@ impl Launcher {
                 !has_ip || !has_tz
             }
         };
-        if !(explicit_sync || rotating || incomplete) {
+        let stale = is_geoip_check_stale(previous, Utc::now().timestamp_millis());
+        if !(explicit_sync || rotating || incomplete || stale) {
             return;
         }
 
@@ -1706,15 +2019,21 @@ impl Launcher {
             failure_reason: None,
             diagnostic_message: "Resolved automatically on launch".to_owned(),
             exit_ip: Some(geo.ip.clone()),
-            direct_ip: previous.and_then(|c| c.direct_ip.clone()),
+            direct_ip: None,
             rotating,
             latency_ms: previous.and_then(|c| c.latency_ms),
             geo: Some(geo),
             attempts: Vec::new(),
             checked_at: Utc::now().timestamp_millis(),
+            udp_supported: previous.and_then(|c| c.udp_supported),
         };
-        if let Ok(updated) = self.store.save_proxy_check(profile_id, &check) {
-            *profile = updated;
+        if let Ok(true) =
+            self.store
+                .save_proxy_check_if_matching(profile_id, launch_proxy, &check)
+        {
+            if let Ok(Some(updated)) = self.store.get_profile(profile_id) {
+                *profile = updated;
+            }
         }
     }
 
@@ -2099,9 +2418,12 @@ async fn verify_launch_owner_blocking(launch: &LaunchRecord) -> io::Result<Optio
     let bin_path = PathBuf::from(&launch.binary_path);
     let data_dir = PathBuf::from(&launch.user_data_dir);
     let debug_port = launch.debug_port;
-    tokio::task::spawn_blocking(move || verify_launch_owner(&bin_path, debug_port, &data_dir))
-        .await
-        .unwrap_or_else(|err| Err(io::Error::other(err.to_string())))
+    let recorded_pid = (launch.pid > 0).then_some(launch.pid);
+    tokio::task::spawn_blocking(move || {
+        verify_launch_owner_preferring_pid(&bin_path, debug_port, &data_dir, recorded_pid)
+    })
+    .await
+    .unwrap_or_else(|err| Err(io::Error::other(err.to_string())))
 }
 
 async fn reap_orphan_holders(user_data_dir: &Path) {
@@ -2157,11 +2479,11 @@ mod tests {
             .unwrap();
 
         let patched_rt = RuntimeInfo {
-            id: "opt-patched-chromium-159.0.8154.34".to_owned(),
+            id: "opt-patched-chromium-159.0.8154.113".to_owned(),
             name: "AliasMode Chromium 159".to_owned(),
-            version: "Chromium 159.0.8154.34".to_owned(),
+            version: "Chromium 159.0.8154.113".to_owned(),
             kind: RuntimeKind::PatchedChromium,
-            executable_path: "/opt/antidebot/runtimes/patched-chromium-159.0.8154.34/chrome"
+            executable_path: "/opt/antidebot/runtimes/patched-chromium-159.0.8154.113/chrome"
                 .to_owned(),
             sha256: None,
             capabilities: RuntimeCapabilities {
@@ -2188,7 +2510,10 @@ mod tests {
             &profile,
             Path::new("/data/profiles/p_linux_bot_01"),
             9444,
-            Some(43210),
+            Some(RelayBrowserSpec {
+                proxy_url: "socks5://127.0.0.1:43210",
+                supports_udp: false,
+            }),
             &[],
             false,
             false,
@@ -2215,7 +2540,7 @@ mod tests {
         assert!(spec.args.contains(&"--window-position=0,0".to_owned()));
         assert!(spec.args.contains(&"--start-maximized".to_owned()));
 
-        // Security & Google session flags
+        // Security, DNS/QUIC isolation & OAuth loopback preservation
         assert!(spec.args.contains(
             &"--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials".to_owned()
         ));
@@ -2224,7 +2549,59 @@ mod tests {
             .contains(&"--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_owned()));
         assert!(spec
             .args
-            .contains(&"--proxy-server=http://127.0.0.1:43210".to_owned()));
+            .contains(&"--proxy-server=socks5://127.0.0.1:43210".to_owned()));
+        assert!(spec
+            .args
+            .contains(&"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_owned()));
+        assert!(spec.args.contains(&"--disable-quic".to_owned()));
+        // CRITICAL: must NOT force loopback through relay so OAuth MCP 127.0.0.1 callbacks work
+        assert!(!spec
+            .args
+            .iter()
+            .any(|a| a.starts_with("--proxy-bypass-list=")));
+
+        // When SOCKS5 UDP is confirmed (supports_udp: true), --disable-quic must be omitted
+        let spec_udp = build_chromium_command_spec_for_os(
+            &patched_rt,
+            &profile,
+            Path::new("/data/profiles/p_linux_bot_01"),
+            9444,
+            Some(RelayBrowserSpec {
+                proxy_url: "socks5://127.0.0.1:43210",
+                supports_udp: true,
+            }),
+            &[],
+            false,
+            false,
+            Some("198.51.100.42"),
+            8,
+            &linux_target,
+        );
+        assert!(spec_udp
+            .args
+            .contains(&"--proxy-server=socks5://127.0.0.1:43210".to_owned()));
+        assert!(spec_udp
+            .args
+            .contains(&"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_owned()));
+        assert!(!spec_udp.args.contains(&"--disable-quic".to_owned()));
+        assert!(!effective_relay_supports_udp(true, None));
+        let mut chk = ProxyCheckResult {
+            status: ProxyStatus::Working,
+            failure_reason: None,
+            diagnostic_message: "OK".to_owned(),
+            exit_ip: Some("198.51.100.42".to_owned()),
+            direct_ip: None,
+            rotating: false,
+            latency_ms: Some(50),
+            geo: None,
+            attempts: Vec::new(),
+            checked_at: 1,
+            udp_supported: Some(false),
+        };
+        assert!(!effective_relay_supports_udp(true, Some(&chk)));
+        chk.udp_supported = Some(true);
+        assert!(effective_relay_supports_udp(true, Some(&chk)));
+        assert!(!effective_relay_supports_udp(false, Some(&chk)));
 
         // Patched Chromium C++ fingerprint flags: Linux persona uses schema v3 --apostate-profile
         // (omitting the 9-font allowlist cap) and never combines it with conflicting --fingerprint=SEED.
@@ -2314,7 +2691,10 @@ mod tests {
             &profile,
             Path::new("/data/profiles/p_linux_bot_01"),
             9444,
-            Some(43210),
+            Some(RelayBrowserSpec {
+                proxy_url: "socks5://127.0.0.1:43210",
+                supports_udp: false,
+            }),
             &[],
             false,
             false,
@@ -2416,6 +2796,7 @@ mod tests {
             relay: Some(relay),
             cancel_token: CancellationToken::new(),
             window_fit_task: None,
+            geo_watcher_task: None,
             exit_watcher_task: None,
         };
         launcher.running.write().await.insert(profile.id.clone(), handle);
@@ -2450,5 +2831,123 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn geoip_freshness_ttl_triggers_resync_after_6_hours() {
+        let store = Store::open_in_memory().unwrap();
+        let mut profile = store
+            .create_profile(
+                ProfileCreateInput {
+                    id: Some("p_geo_ttl".to_owned()),
+                    name: "Geo TTL".to_owned(),
+                    proxy: Some(ProxySpec {
+                        scheme: ProxyScheme::Socks5,
+                        host: "proxy.example.net".to_owned(),
+                        port: 1080,
+                        username: "u".to_owned(),
+                        password: RedactedString::new("p"),
+                    }),
+                    ..ProfileCreateInput::default()
+                },
+                159,
+                8,
+            )
+            .unwrap();
+        let now_ms = 1_800_000_000_000i64;
+        let fresh_check = ProxyCheckResult {
+            status: ProxyStatus::Working,
+            failure_reason: None,
+            diagnostic_message: "OK".to_owned(),
+            exit_ip: Some("198.51.100.10".to_owned()),
+            direct_ip: None,
+            rotating: false,
+            latency_ms: Some(50),
+            geo: Some(GeoIpInfo {
+                ip: "198.51.100.10".to_owned(),
+                country_code: Some("DE".to_owned()),
+                country_name: Some("Germany".to_owned()),
+                region: None,
+                city: Some("Berlin".to_owned()),
+                timezone: Some("Europe/Berlin".to_owned()),
+                locale: Some("de-DE".to_owned()),
+                isp: None,
+                latitude: Some(52.52),
+                longitude: Some(13.405),
+                source: "geojs".to_owned(),
+            }),
+            attempts: Vec::new(),
+            checked_at: now_ms - (5 * 60 * 60 * 1000), // 5h old -> fresh
+            udp_supported: Some(true),
+        };
+        profile.last_proxy_check = Some(fresh_check.clone());
+        let opts = LaunchOptions::default();
+        assert!(
+            !should_auto_sync_geoip_at(&profile, &opts, now_ms),
+            "5h-old GeoIP check must be considered fresh"
+        );
+
+        let mut stale_check = fresh_check;
+        stale_check.checked_at = now_ms - (6 * 60 * 60 * 1000 + 1); // > 6h -> stale
+        profile.last_proxy_check = Some(stale_check);
+        assert!(
+            should_auto_sync_geoip_at(&profile, &opts, now_ms),
+            ">6h-old GeoIP check must trigger auto-resync"
+        );
+    }
+
+    #[test]
+    fn sync_profile_fingerprint_from_geo_preserves_manual_timezone_coordinates() {
+        let base = std::env::temp_dir().join(format!(
+            "antidebot-manual-tz-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut fp = crate::fingerprint::generate_fingerprint(
+            "p_manual_tz",
+            PlatformOs::Linux,
+            159,
+            8,
+            Some("America/New_York"),
+            Some("en-US"),
+        );
+        fp.timezone_manual = true;
+        let expected_ny_geo = fp.geolocation.clone().expect("NY geo");
+        let mut profile = store
+            .create_profile(
+                ProfileCreateInput {
+                    id: Some("p_manual_tz".to_owned()),
+                    name: "Manual TZ".to_owned(),
+                    fingerprint: Some(fp),
+                    ..ProfileCreateInput::default()
+                },
+                159,
+                8,
+            )
+            .unwrap();
+        let launcher = Launcher::new(Arc::clone(&store), base);
+
+        let berlin_geo = GeoIpInfo {
+            ip: "198.51.100.7".to_owned(),
+            country_code: Some("DE".to_owned()),
+            country_name: Some("Germany".to_owned()),
+            region: None,
+            city: Some("Berlin".to_owned()),
+            timezone: Some("Europe/Berlin".to_owned()),
+            locale: Some("de-DE".to_owned()),
+            isp: None,
+            latitude: Some(52.52),
+            longitude: Some(13.405),
+            source: "geojs".to_owned(),
+        };
+
+        launcher.sync_profile_fingerprint_from_geo(&profile.id.clone(), &mut profile, &berlin_geo);
+        assert_eq!(profile.fingerprint.timezone, "America/New_York");
+        assert_eq!(profile.fingerprint.locale, "en-US");
+        assert_eq!(
+            profile.fingerprint.geolocation,
+            Some(expected_ny_geo),
+            "timezone_manual=true must NOT pull proxy country (Berlin) coordinates"
+        );
     }
 }

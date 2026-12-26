@@ -365,14 +365,27 @@ test("окно кисти на компьютере: «Назад» закрыв
   // Окно закрылось само — его запись снята, следующая «Назад» не съестся впустую.
   await expect.poll(() => page.evaluate(() => (history.state as Record<string, unknown> | null)?.brushEdit === true)).toBe(false);
 
-  // Без отправки «Назад» закрывает окно, а не просмотр; записи окна в истории не остаётся.
+  // Без правок «Назад» закрывает окно сразу, а не просмотр; записи окна в истории не остаётся.
   await page.getByTestId("viewer-brush-edit").click();
-  await mouseStroke(page, dialog.getByTestId("brush-canvas"));
+  await expect(dialog).toBeVisible();
   await historyBack(page);
   await expect(dialog).toBeHidden();
   await expect(page.getByTestId("viewer")).toBeVisible();
   await expect(page).toHaveURL(new RegExp(`/r/${source}$`));
   expect(await page.evaluate(() => (history.state as Record<string, unknown> | null)?.brushEdit === true)).toBe(false);
+
+  // Со штрихом «Назад» сначала спрашивает; «Выбросить» закрывает окно и снимает запись в истории.
+  await page.getByTestId("viewer-brush-edit").click();
+  await mouseStroke(page, dialog.getByTestId("brush-canvas"));
+  await historyBack(page);
+  const question = page.getByRole("dialog", { name: "Выбросить правку?" });
+  await expect(question).toBeVisible();
+  await expect(dialog).toBeVisible();
+  await question.getByTestId("brush-discard").click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByTestId("viewer")).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`/r/${source}$`));
+  await expect.poll(() => page.evaluate(() => (history.state as Record<string, unknown> | null)?.brushEdit === true)).toBe(false);
 });
 
 test("окно кисти на компьютере: «Назад» сначала закрывает открытое меню; пока правка уходит, штрих и текст не принимаются и не пропадают", async ({ page }) => {
@@ -841,4 +854,87 @@ test("кисть на компьютере: «Выделить» — неба н
   await expect(dialog.getByTestId("brush-area-status")).toHaveText("Неба на этой картинке не нашлось. Закрасьте кистью, что изменить");
   await expect(dialog.getByTestId("brush-undo")).toBeDisabled();
   await expect(select).toBeDisabled();
+});
+
+test("кисть на компьютере: пустая закрывается сразу; с мазком, текстом или пометкой — «Выбросить правку?» и предупреждение beforeunload", async ({ page }) => {
+  const source = await readyImage(page, "brush-discard");
+  await page.goto(`/r/${source}`);
+  await expect(page.getByTestId("viewer-image")).toHaveJSProperty("complete", true);
+  const dialog = page.getByRole("dialog", { name: "Править кистью" });
+  const question = page.getByRole("dialog", { name: "Выбросить правку?" });
+  const beforeUnloadPrevented = () =>
+    page.evaluate(() => {
+      const e = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(e);
+      return e.defaultPrevented;
+    });
+
+  // Пустая кисть: крестик и Escape закрывают сразу, beforeunload не мешает.
+  await page.getByTestId("viewer-brush-edit").click();
+  await expect(dialog).toBeVisible();
+  expect(await beforeUnloadPrevented()).toBe(false);
+  await dialog.getByTestId("brush-close").click();
+  await expect(dialog).toBeHidden();
+  await expect(question).toHaveCount(0);
+
+  await page.getByTestId("viewer-brush-edit").click();
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(question).toHaveCount(0);
+
+  // С мазком: beforeunload срабатывает; крестик, Escape и «Назад» спрашивают; «Остаться» и Escape в вопросе сохраняют разметку.
+  await page.getByTestId("viewer-brush-edit").click();
+  await mouseStroke(page, dialog.getByTestId("brush-canvas"));
+  await expect.poll(() => paintedPixels(dialog)).toBeGreaterThan(0);
+  expect(await beforeUnloadPrevented()).toBe(true);
+
+  await dialog.getByTestId("brush-close").click();
+  await expect(question).toBeVisible();
+  await expect(question.getByTestId("brush-discard-stay")).toBeFocused();
+  await question.getByTestId("brush-discard-stay").click();
+  await expect(question).toBeHidden();
+  await expect(dialog).toBeVisible();
+  expect(await paintedPixels(dialog)).toBeGreaterThan(0);
+
+  await page.keyboard.press("Escape");
+  await expect(question).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(question).toBeHidden();
+  await expect(dialog).toBeVisible();
+
+  await historyBack(page);
+  await expect(question).toBeVisible();
+  await historyBack(page);
+  await expect(question).toBeHidden();
+  await expect(dialog).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(question).toBeVisible();
+  await question.getByTestId("brush-discard").click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByTestId("viewer")).toBeVisible();
+  expect(await beforeUnloadPrevented()).toBe(false);
+
+  // Только текст промпта (без мазка) — тоже спрашивает.
+  await page.getByTestId("viewer-brush-edit").click();
+  await dialog.getByLabel("Что сделать", { exact: true }).fill("Сделайте закат");
+  expect(await beforeUnloadPrevented()).toBe(true);
+  await dialog.getByTestId("brush-close").click();
+  await expect(question).toBeVisible();
+  await question.getByTestId("brush-discard").click();
+  await expect(dialog).toBeHidden();
+
+  // С пометкой: первый Escape снимает выделение стрелки, второй — открывает вопрос.
+  await page.getByTestId("viewer-brush-edit").click();
+  await dialog.getByRole("radio", { name: "Стрелка" }).click();
+  await mouseDrag(page, dialog.getByTestId("brush-canvas"), [0.2, 0.3], [0.5, 0.3]);
+  await expect(dialog.getByTestId("annotation-layer").getByTestId("annotation-note-arrow")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(question).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(question).toBeVisible();
+  await question.getByTestId("brush-discard").click();
+  await expect(dialog).toBeHidden();
 });

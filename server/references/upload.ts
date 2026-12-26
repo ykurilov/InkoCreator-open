@@ -11,7 +11,7 @@ import { fileKey, saveFile, storeReferenceAudio, storeReferenceVideo, studioFile
 import { dropUnreferencedFiles } from "../files/orphans.ts";
 import { referencedIn } from "../files/referenced.ts";
 import { HttpError, invalid } from "../http/errors.ts";
-import { assertRoomForUpload, assertUploadsNotFull } from "./room.ts";
+import { assertRoomForUpload, assertUploadsNotFull, lockUserUploads } from "./room.ts";
 
 export const REFERENCE_MAX_SIDE = REFERENCE_LIMITS.maxReferenceSide;
 export const tooLarge = () => new HttpError(413, "too_large", `Файл больше ${REFERENCE_LIMITS.maxReferenceBytes / 1024 / 1024} МБ`);
@@ -53,8 +53,30 @@ function toRefDto(row: typeof references.$inferSelect): Reference {
 }
 
 async function existingUpload(deps: AppDeps, userId: string, contentHash: string): Promise<Reference | null> {
-  const [row] = await deps.db.update(references).set({ removedAt: null }).where(and(eq(references.userId, userId), eq(references.contentHash, contentHash))).returning();
-  return row ? toRefDto(row) : null;
+  const [found] = await deps.db
+    .select()
+    .from(references)
+    .where(and(eq(references.userId, userId), eq(references.contentHash, contentHash)))
+    .limit(1);
+  if (!found) return null;
+  if (found.removedAt === null) return toRefDto(found);
+  return withTransaction(deps.db, async (tx) => {
+    await lockUserUploads(tx, userId);
+    const [fresh] = await tx
+      .select()
+      .from(references)
+      .where(and(eq(references.userId, userId), eq(references.contentHash, contentHash)))
+      .limit(1);
+    if (!fresh) return null;
+    if (fresh.removedAt === null) return toRefDto(fresh);
+    if (fresh.source === "upload" && (fresh.bytes ?? 0) > 0) await assertRoomForUpload(deps, tx, userId, fresh.bytes ?? 0);
+    const [restored] = await tx
+      .update(references)
+      .set({ removedAt: null })
+      .where(eq(references.id, fresh.id))
+      .returning();
+    return toRefDto(restored ?? fresh);
+  });
 }
 
 export async function dropOrphanFiles(deps: Pick<AppDeps, "db" | "config">, referenceId: string, keys: string[]): Promise<void> {
@@ -72,6 +94,12 @@ function rejectMedia(error: unknown, kind: "video" | "audio"): never {
 }
 export const videoRejected = (error: unknown): never => rejectMedia(error, "video");
 
+type CommitTxResult =
+  | { kind: "unclaimed" }
+  | { kind: "reused"; row: typeof references.$inferSelect }
+  | { kind: "inserted"; row: typeof references.$inferSelect }
+  | { kind: "conflict" };
+
 async function commitReferenceInsert(
   deps: AppDeps,
   id: string,
@@ -81,20 +109,53 @@ async function commitReferenceInsert(
   values: typeof references.$inferInsert,
   opts: { checkQuota: boolean; contentHash?: string; claim?: (tx: Tx) => Promise<boolean> },
 ): Promise<UploadOutcome | null> {
-  const inserted = await withTransaction(deps.db, async (tx) => {
-    if (opts.claim && !(await opts.claim(tx))) return null;
-    if (opts.checkQuota) await assertRoomForUpload(deps, tx, userId, bytes);
-    return tx.insert(references).values(values).onConflictDoNothing(onSameUpload).returning();
+  const outcome = await withTransaction<CommitTxResult>(deps.db, async (tx) => {
+    if (opts.claim && !(await opts.claim(tx))) return { kind: "unclaimed" };
+    if (opts.checkQuota) {
+      await lockUserUploads(tx, userId);
+      if (opts.contentHash) {
+        const [existing] = await tx
+          .select()
+          .from(references)
+          .where(and(eq(references.userId, userId), eq(references.source, "upload"), eq(references.contentHash, opts.contentHash)))
+          .limit(1);
+        if (existing) {
+          if (existing.removedAt === null) return { kind: "reused", row: existing };
+          const adding = existing.bytes ?? bytes;
+          if (adding > 0) await assertRoomForUpload(deps, tx, userId, adding);
+          const [restored] = await tx
+            .update(references)
+            .set({ removedAt: null })
+            .where(eq(references.id, existing.id))
+            .returning();
+          return { kind: "reused", row: restored ?? existing };
+        }
+      }
+      await assertRoomForUpload(deps, tx, userId, bytes);
+    }
+    const inserted = await tx.insert(references).values(values).onConflictDoNothing(onSameUpload).returning();
+    return inserted[0] ? { kind: "inserted", row: inserted[0] } : { kind: "conflict" };
   }).catch(async (error: unknown) => {
     await dropOrphanFiles(deps, id, keys);
     throw error;
   });
-  if (inserted === null) { await dropOrphanFiles(deps, id, keys); return null; }
-  if (inserted.length === 0 && opts.contentHash) {
+  if (outcome.kind === "unclaimed") {
+    await dropOrphanFiles(deps, id, keys);
+    return null;
+  }
+  if (outcome.kind === "reused") {
+    await dropOrphanFiles(deps, id, keys);
+    return { created: false, reference: toRefDto(outcome.row) };
+  }
+  if (outcome.kind === "conflict" && opts.contentHash) {
     await dropOrphanFiles(deps, id, keys);
     return { created: false, reference: (await existingUpload(deps, userId, opts.contentHash))! };
   }
-  return { created: true, reference: toRefDto(inserted[0]!) };
+  if (outcome.kind === "inserted") {
+    return { created: true, reference: toRefDto(outcome.row) };
+  }
+  await dropOrphanFiles(deps, id, keys);
+  return null;
 }
 
 export async function saveVideoReference(

@@ -75,33 +75,47 @@ pub fn find_profile_dir_holders(user_data_dir: &Path) -> io::Result<Vec<ProcessI
         .collect())
 }
 
+fn matches_launch_owner(
+    proc_info: &ProcessInfo,
+    expected_bin: &Path,
+    port_str: &str,
+    expected_dir: &Path,
+) -> bool {
+    canonicalize_or_abs(&proc_info.exe_path) == expected_bin
+        && extract_arg_value(&proc_info.argv, "--remote-debugging-port") == Some(port_str)
+        && extract_arg_value(&proc_info.argv, "--user-data-dir")
+            .is_some_and(|val| canonicalize_or_abs(Path::new(val)) == expected_dir)
+}
+
 /// Verifies exact ownership of a Chromium launch by matching the triple:
-/// `(canonical exe_path, --remote-debugging-port=<debug_port>, --user-data-dir=<canonical abs_path>)`.
-///
-/// Prefers the main browser process (no `--type=` switch) when multiple processes match.
-pub fn verify_launch_owner(
+/// `(canonical exe_path, --remote-debugging-port=<debug_port>, --user-data-dir=<canonical abs_path>)`,
+/// preferring `preferred_pid` (when provided and matching as a main browser process without `--type=`)
+/// so a short-lived pre-exec forked child cannot shadow the recorded browser PID.
+pub fn verify_launch_owner_preferring_pid(
     binary_path: &Path,
     debug_port: u16,
     user_data_dir: &Path,
+    preferred_pid: Option<u32>,
 ) -> io::Result<Option<ProcessInfo>> {
     let expected_bin = canonicalize_or_abs(binary_path);
     let expected_dir = canonicalize_or_abs(user_data_dir);
     let port_str = debug_port.to_string();
 
+    if let Some(pid) = preferred_pid.filter(|&p| p > 0) {
+        if let Some(proc_info) = inspect_process(pid) {
+            if matches_launch_owner(&proc_info, &expected_bin, &port_str, &expected_dir)
+                && extract_arg_value(&proc_info.argv, "--type").is_none()
+            {
+                return Ok(Some(proc_info));
+            }
+        }
+    }
+
     let processes = list_processes()?;
     let mut fallback_match: Option<ProcessInfo> = None;
 
     for proc_info in processes {
-        if canonicalize_or_abs(&proc_info.exe_path) != expected_bin {
-            continue;
-        }
-        if extract_arg_value(&proc_info.argv, "--remote-debugging-port") != Some(port_str.as_str())
-        {
-            continue;
-        }
-        let dir_matches = extract_arg_value(&proc_info.argv, "--user-data-dir")
-            .is_some_and(|val| canonicalize_or_abs(Path::new(val)) == expected_dir);
-        if !dir_matches {
+        if !matches_launch_owner(&proc_info, &expected_bin, &port_str, &expected_dir) {
             continue;
         }
 
@@ -115,6 +129,18 @@ pub fn verify_launch_owner(
     }
 
     Ok(fallback_match)
+}
+
+/// Verifies exact ownership of a Chromium launch by matching the triple:
+/// `(canonical exe_path, --remote-debugging-port=<debug_port>, --user-data-dir=<canonical abs_path>)`.
+///
+/// Prefers the main browser process (no `--type=` switch) when multiple processes match.
+pub fn verify_launch_owner(
+    binary_path: &Path,
+    debug_port: u16,
+    user_data_dir: &Path,
+) -> io::Result<Option<ProcessInfo>> {
+    verify_launch_owner_preferring_pid(binary_path, debug_port, user_data_dir, None)
 }
 
 /// Sends `SIGKILL` to `pid`. Callers MUST verify process ownership first via
@@ -373,16 +399,16 @@ mod tests {
         let argc: i32 = 4;
         buf.extend_from_slice(&argc.to_ne_bytes());
         buf.extend_from_slice(
-            "/Volumes/ExternalDisk/Мои приложения/Chromium.app/Contents/MacOS/Chromium\0".as_bytes(),
+            "/Volumes/TestDisk/Мои приложения/Chromium.app/Contents/MacOS/Chromium\0".as_bytes(),
         );
         // Alignment padding bytes
         buf.extend_from_slice(&[0, 0, 0]);
         // argv[0..4]
         buf.extend_from_slice(
-            "/Volumes/ExternalDisk/Мои приложения/Chromium.app/Contents/MacOS/Chromium\0".as_bytes(),
+            "/Volumes/TestDisk/Мои приложения/Chromium.app/Contents/MacOS/Chromium\0".as_bytes(),
         );
         buf.extend_from_slice(
-            "--user-data-dir=/Users/test/Library/Application Support/Antidebot/Мои профили/p_1\0"
+            "--user-data-dir=/Users/test/Library/Application Support/TestBrowser/Мои профили/p_1\0"
                 .as_bytes(),
         );
         buf.extend_from_slice(b"\0"); // empty argument
@@ -393,12 +419,12 @@ mod tests {
         let (exe, argv) = parse_kern_procargs2(&buf).expect("parse KERN_PROCARGS2");
         assert_eq!(
             exe,
-            PathBuf::from("/Volumes/ExternalDisk/Мои приложения/Chromium.app/Contents/MacOS/Chromium")
+            PathBuf::from("/Volumes/TestDisk/Мои приложения/Chromium.app/Contents/MacOS/Chromium")
         );
         assert_eq!(argv.len(), 4);
         assert_eq!(
             argv[1],
-            "--user-data-dir=/Users/test/Library/Application Support/Antidebot/Мои профили/p_1"
+            "--user-data-dir=/Users/test/Library/Application Support/TestBrowser/Мои профили/p_1"
         );
         assert_eq!(argv[2], "");
         assert_eq!(argv[3], "--remote-debugging-port=9444");

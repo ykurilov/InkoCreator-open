@@ -953,6 +953,7 @@ fn offline_proxy_check_opts(mock_server_url: &str) -> ProxyCheckOptions {
         egress_urls: vec![format!("{mock_server_url}/ip")],
         skip_geoip: true,
         direct_override: Some(Some("198.51.100.1".to_owned())),
+        allow_loopback_targets_for_test: true,
         ..ProxyCheckOptions::default()
     }
 }
@@ -1080,7 +1081,7 @@ async fn unconfigured_encryption_key_returns_503_on_mcp_while_core_routes_work()
     assert_eq!(resp.status(), StatusCode::OK);
     let health: Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(health["version"], "0.2.4");
+    assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
 
     create_profile(&h.app, "p-no-key", None).await;
 

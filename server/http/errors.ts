@@ -26,7 +26,7 @@ export class NotImplementedError extends Error {
 }
 
 export const unauthenticated = () => new HttpError(401, "unauthenticated", "Нужно войти");
-export const forbidden = () => new HttpError(403, "forbidden", "Недостаточно прав");
+export const forbidden = (message = "Недостаточно прав") => new HttpError(403, "forbidden", message);
 /** И для несуществующего, и для чужого: чужое неотличимо от несуществующего (FR-002). */
 export const notFound = () => new HttpError(404, "not_found", "Не найдено");
 /** Видеофайл удалён после срока хранения (410). */

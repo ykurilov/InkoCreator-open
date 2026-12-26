@@ -10,17 +10,20 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::fingerprint::{fnv1a_32, generate_fingerprint, regenerate_fingerprint_with_seed};
+use crate::mcp_crypto::McpCrypto;
 use crate::models::{
-    AppSettings, CloneMode, ExtensionRecord, FingerprintConfig, FingerprintVerdict, GroupRecord,
-    JobRecord, JobStatus, LaunchRecord, ObservedFingerprint, Profile, ProfileCreateInput,
-    ProfileUpdateInput, ProxyCheckResult, ProxySpec, WebRtcPolicy,
+    is_fatal_proxy_failure, AppSettings, CloneMode, ExtensionRecord, FingerprintConfig,
+    FingerprintVerdict, GroupRecord, JobRecord, JobStatus, LaunchRecord, ObservedFingerprint,
+    Profile, ProfileCreateInput, ProfileUpdateInput, ProxyCheckResult, ProxySpec, ProxyStatus,
+    WebRtcPolicy,
 };
 use crate::profile_id::{
     generate_profile_id, resolve_profile_dir, validate_profile_id, ProfileIdError,
 };
-use crate::proxy::proxy_identity_key;
+use crate::proxy::{proxy_identity_key, redact_proxy_host_in_check};
 
 const SETTINGS_KEY_APP: &str = "app_settings";
+const PROXY_ENC_PREFIX: &str = "enc:";
 
 /// Lock and rebuildable cache files/directories excluded when cloning a profile with session data.
 pub const CLONE_EXCLUDED_NAMES: &[&str] = &[
@@ -62,6 +65,8 @@ pub enum StoreError {
     GroupHasChildren(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error("proxy encryption error: {0}")]
+    Encryption(String),
     #[error("store mutex was poisoned")]
     LockPoisoned,
 }
@@ -86,12 +91,22 @@ pub struct ProfileListFilter {
 /// Thread-safe SQLite store for AntiDebrowser (safe to wrap in Tauri `State<Store>`).
 pub struct Store {
     conn: Mutex<Connection>,
+    crypto: Option<McpCrypto>,
 }
 
 impl Store {
     /// Opens or creates a file-backed SQLite database with WAL mode, foreign keys,
-    /// busy timeout, and idempotent schema migrations.
+    /// busy timeout, and idempotent schema migrations (plaintext `proxy_json`).
     pub fn open(db_path: &Path) -> Result<Self, StoreError> {
+        Self::open_with_crypto(db_path, None)
+    }
+
+    /// Opens or creates a file-backed SQLite database with optional transparent AES-256-GCM
+    /// encryption (`enc:v1:...`) for `profiles.proxy_json`.
+    pub fn open_with_crypto(
+        db_path: &Path,
+        crypto: Option<McpCrypto>,
+    ) -> Result<Self, StoreError> {
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -105,6 +120,7 @@ impl Store {
         )?;
         let store = Self {
             conn: Mutex::new(conn),
+            crypto,
         };
         store.migrate()?;
         Ok(store)
@@ -112,6 +128,12 @@ impl Store {
 
     /// Opens an isolated in-memory SQLite database (ideal for tests).
     pub fn open_in_memory() -> Result<Self, StoreError> {
+        Self::open_in_memory_with_crypto(None)
+    }
+
+    /// Opens an isolated in-memory SQLite database with optional transparent AES-256-GCM
+    /// encryption (`enc:v1:...`) for `profiles.proxy_json`.
+    pub fn open_in_memory_with_crypto(crypto: Option<McpCrypto>) -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
@@ -119,6 +141,7 @@ impl Store {
         )?;
         let store = Self {
             conn: Mutex::new(conn),
+            crypto,
         };
         store.migrate()?;
         Ok(store)
@@ -317,7 +340,7 @@ impl Store {
         }
 
         let tags_json = serde_json::to_string(&tags)?;
-        let proxy_json = input.proxy.as_ref().map(serde_json::to_string).transpose()?;
+        let proxy_json = encode_proxy_json(input.proxy.as_ref(), self.crypto.as_ref())?;
         let fp_json = serde_json::to_string(&fingerprint)?;
         let webrtc_str = serialize_webrtc_policy(webrtc_policy)?;
         let ext_json = serde_json::to_string(&extensions)?;
@@ -372,14 +395,14 @@ impl Store {
             ],
         )?;
 
-        fetch_profile_by_id(&conn, &id)?
+        fetch_profile_by_id(&conn, &id, self.crypto.as_ref())?
             .ok_or_else(|| StoreError::NotFound(format!("profile '{id}'")))
     }
 
     /// Fetches a profile by ID (including trashed profiles).
     pub fn get_profile(&self, id: &str) -> Result<Option<Profile>, StoreError> {
         let conn = self.lock()?;
-        fetch_profile_by_id(&conn, id)
+        fetch_profile_by_id(&conn, id, self.crypto.as_ref())
     }
 
     /// Lists profiles matching the supplied filter.
@@ -408,7 +431,10 @@ impl Store {
         sql.push_str(" ORDER BY rowid ASC");
 
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(bound_params.iter()), row_to_profile)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(bound_params.iter()),
+            row_to_raw_profile,
+        )?;
 
         let query_lower = filter
             .query
@@ -425,8 +451,8 @@ impl Store {
 
         let mut results = Vec::new();
         for row in rows {
-            let profile = match row {
-                Ok(profile) => profile,
+            let raw_row = match row {
+                Ok(raw_row) => raw_row,
                 Err(err @ rusqlite::Error::FromSqlConversionFailure(..)) => {
                     // One corrupt JSON column must not hide every other profile from the list.
                     tracing::warn!(error = %err, "skipping profile row with unreadable data");
@@ -434,6 +460,7 @@ impl Store {
                 }
                 Err(err) => return Err(StoreError::Sqlite(err)),
             };
+            let profile = raw_row.into_profile(self.crypto.as_ref())?;
 
             if let Some(ref tag) = tag_lower {
                 if !profile.tags.iter().any(|t| t.to_lowercase() == *tag) {
@@ -472,7 +499,7 @@ impl Store {
         patch: ProfileUpdateInput,
     ) -> Result<Profile, StoreError> {
         let conn = self.lock()?;
-        let mut profile = fetch_profile_by_id(&conn, id)?
+        let mut profile = fetch_profile_by_id(&conn, id, self.crypto.as_ref())?
             .ok_or_else(|| StoreError::NotFound(format!("profile '{id}'")))?;
 
         if profile.trashed_at > 0 {
@@ -573,11 +600,7 @@ impl Store {
         profile.updated_at = now;
 
         let tags_json = serde_json::to_string(&profile.tags)?;
-        let proxy_json = profile
-            .proxy
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
+        let proxy_json = encode_proxy_json(profile.proxy.as_ref(), self.crypto.as_ref())?;
         let last_proxy_check_json = profile
             .last_proxy_check
             .as_ref()
@@ -655,7 +678,7 @@ impl Store {
     /// without touching its `user_data_dir` on disk.
     pub fn trash_profile(&self, id: &str) -> Result<Profile, StoreError> {
         let conn = self.lock()?;
-        if fetch_profile_by_id(&conn, id)?.is_none() {
+        if fetch_profile_by_id(&conn, id, self.crypto.as_ref())?.is_none() {
             return Err(StoreError::NotFound(format!("profile '{id}'")));
         }
         let now = now_ms();
@@ -663,7 +686,7 @@ impl Store {
             "UPDATE profiles SET trashed_at = ?2, keep_open = 0, updated_at = ?2 WHERE id = ?1",
             params![id, now],
         )?;
-        fetch_profile_by_id(&conn, id)?
+        fetch_profile_by_id(&conn, id, self.crypto.as_ref())?
             .ok_or_else(|| StoreError::NotFound(format!("profile '{id}'")))
     }
 
@@ -671,7 +694,7 @@ impl Store {
     /// if non-empty.
     pub fn restore_profile(&self, id: &str) -> Result<Profile, StoreError> {
         let conn = self.lock()?;
-        let existing = fetch_profile_by_id(&conn, id)?
+        let existing = fetch_profile_by_id(&conn, id, self.crypto.as_ref())?
             .ok_or_else(|| StoreError::NotFound(format!("profile '{id}'")))?;
         let now = now_ms();
 
@@ -684,7 +707,7 @@ impl Store {
             params![id, now],
         )?;
 
-        fetch_profile_by_id(&conn, id)?
+        fetch_profile_by_id(&conn, id, self.crypto.as_ref())?
             .ok_or_else(|| StoreError::NotFound(format!("profile '{id}'")))
     }
 
@@ -703,7 +726,7 @@ impl Store {
         let dir = resolve_profile_dir(profiles_root, id)?;
 
         let mut conn = self.lock()?;
-        if fetch_profile_by_id(&conn, id)?.is_none() {
+        if !profile_row_exists(&conn, id)? {
             return Err(StoreError::NotFound(format!("profile '{id}'")));
         }
 
@@ -840,7 +863,7 @@ impl Store {
     /// Toggles the `keep_open` flag on an active profile.
     pub fn set_keep_open(&self, id: &str, keep_open: bool) -> Result<Profile, StoreError> {
         let conn = self.lock()?;
-        let existing = fetch_profile_by_id(&conn, id)?
+        let existing = fetch_profile_by_id(&conn, id, self.crypto.as_ref())?
             .ok_or_else(|| StoreError::NotFound(format!("profile '{id}'")))?;
         if existing.trashed_at > 0 {
             return Err(StoreError::ProfileTrashed(id.to_owned()));
@@ -850,7 +873,7 @@ impl Store {
             "UPDATE profiles SET keep_open = ?2, updated_at = ?3 WHERE id = ?1",
             params![id, bool_to_int(keep_open), now],
         )?;
-        fetch_profile_by_id(&conn, id)?
+        fetch_profile_by_id(&conn, id, self.crypto.as_ref())?
             .ok_or_else(|| StoreError::NotFound(format!("profile '{id}'")))
     }
 
@@ -862,24 +885,65 @@ impl Store {
         })
     }
 
-    /// Persists the latest proxy health check result for a profile.
+    /// Persists the latest proxy health check result for a profile and updates/clears `proxy_error`
+    /// using fatal-only quarantine rules (`AuthenticationFailed`, `PaymentRequired`,
+    /// `ForbiddenByProxy`, `ProxyBypassed`).
     pub fn save_proxy_check(
         &self,
         id: &str,
         result: &ProxyCheckResult,
     ) -> Result<Profile, StoreError> {
         let conn = self.lock()?;
-        if fetch_profile_by_id(&conn, id)?.is_none() {
-            return Err(StoreError::NotFound(format!("profile '{id}'")));
+        let existing = fetch_profile_by_id(&conn, id, self.crypto.as_ref())?
+            .ok_or_else(|| StoreError::NotFound(format!("profile '{id}'")))?;
+        let mut sanitized = result.clone();
+        if let Some(ref proxy) = existing.proxy {
+            redact_proxy_host_in_check(&mut sanitized, &proxy.host);
         }
-        let json = serde_json::to_string(result)?;
+        let proxy_error = proxy_error_from_check(&sanitized);
+        let json = serde_json::to_string(&sanitized)?;
         let now = now_ms();
         conn.execute(
-            "UPDATE profiles SET last_proxy_check_json = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, &json, now],
+            "UPDATE profiles SET last_proxy_check_json = ?2, proxy_error = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id, &json, &proxy_error, now],
         )?;
-        fetch_profile_by_id(&conn, id)?
+        fetch_profile_by_id(&conn, id, self.crypto.as_ref())?
             .ok_or_else(|| StoreError::NotFound(format!("profile '{id}'")))
+    }
+
+    /// Atomically persists `result` (and updates/clears `proxy_error` using fatal-only quarantine)
+    /// ONLY if the profile is active (not trashed) and its current proxy still matches
+    /// `expected_proxy` by identity key under the store lock.
+    ///
+    /// Prevents a slow, stale proxy check from overwriting or quarantining a newly configured proxy.
+    pub fn save_proxy_check_if_matching(
+        &self,
+        profile_id: &str,
+        expected_proxy: &ProxySpec,
+        result: &ProxyCheckResult,
+    ) -> Result<bool, StoreError> {
+        let expected_key = proxy_identity_key(expected_proxy);
+        let conn = self.lock()?;
+        let Some(profile) = fetch_profile_by_id(&conn, profile_id, self.crypto.as_ref())? else {
+            return Ok(false);
+        };
+        if profile.trashed_at > 0 {
+            return Ok(false);
+        }
+        if profile.proxy.as_ref().map(proxy_identity_key).as_deref() != Some(expected_key.as_str())
+        {
+            return Ok(false);
+        }
+        let mut sanitized = result.clone();
+        redact_proxy_host_in_check(&mut sanitized, &expected_proxy.host);
+        let proxy_error = proxy_error_from_check(&sanitized);
+        let json = serde_json::to_string(&sanitized)?;
+        let now = now_ms();
+        conn.execute(
+            "UPDATE profiles SET last_proxy_check_json = ?2, proxy_error = ?3, updated_at = ?4 WHERE id = ?1",
+            params![profile_id, &json, &proxy_error, now],
+        )?;
+        Ok(true)
     }
 
     /// Persists expected/observed fingerprint snapshots and attestation verdict for a profile.
@@ -891,7 +955,7 @@ impl Store {
         verdict: Option<&FingerprintVerdict>,
     ) -> Result<Profile, StoreError> {
         let conn = self.lock()?;
-        if fetch_profile_by_id(&conn, id)?.is_none() {
+        if fetch_profile_by_id(&conn, id, self.crypto.as_ref())?.is_none() {
             return Err(StoreError::NotFound(format!("profile '{id}'")));
         }
         let expected_json = expected.map(serde_json::to_string).transpose()?;
@@ -907,7 +971,7 @@ impl Store {
             WHERE id = ?1",
             params![id, &expected_json, &observed_json, &verdict_json, now],
         )?;
-        fetch_profile_by_id(&conn, id)?
+        fetch_profile_by_id(&conn, id, self.crypto.as_ref())?
             .ok_or_else(|| StoreError::NotFound(format!("profile '{id}'")))
     }
 
@@ -1770,14 +1834,140 @@ const PROFILE_SELECT_COLS: &str = "
     trashed_at, created_at, updated_at, last_open_at
 ";
 
-fn fetch_profile_by_id(conn: &Connection, id: &str) -> Result<Option<Profile>, StoreError> {
-    let sql = format!("SELECT {PROFILE_SELECT_COLS} FROM profiles WHERE id = ?1");
-    conn.query_row(&sql, params![id], row_to_profile)
-        .optional()
-        .map_err(StoreError::Sqlite)
+fn proxy_error_from_check(result: &ProxyCheckResult) -> Option<String> {
+    if result.status == ProxyStatus::Failed && is_fatal_proxy_failure(result.failure_reason) {
+        let msg = result.diagnostic_message.trim();
+        if !msg.is_empty() {
+            Some(msg.to_owned())
+        } else {
+            Some(result.failure_reason.map_or_else(
+                || "Ошибка проверки прокси".to_owned(),
+                |r| r.user_message_ru().to_owned(),
+            ))
+        }
+    } else {
+        None
+    }
 }
 
-fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
+fn profile_row_exists(conn: &Connection, id: &str) -> Result<bool, StoreError> {
+    let found: Option<i64> = conn
+        .query_row("SELECT 1 FROM profiles WHERE id = ?1", params![id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn encode_proxy_json(
+    proxy: Option<&ProxySpec>,
+    crypto: Option<&McpCrypto>,
+) -> Result<Option<String>, StoreError> {
+    let Some(spec) = proxy else {
+        return Ok(None);
+    };
+    let plain = serde_json::to_string(spec)?;
+    match crypto {
+        Some(c) => {
+            let encrypted = c
+                .encrypt(&plain)
+                .map_err(|e| StoreError::Encryption(e.to_string()))?;
+            Ok(Some(format!("{PROXY_ENC_PREFIX}{encrypted}")))
+        }
+        None => Ok(Some(plain)),
+    }
+}
+
+fn decode_proxy_json(
+    raw: Option<&str>,
+    crypto: Option<&McpCrypto>,
+) -> Result<Option<ProxySpec>, StoreError> {
+    let Some(raw_str) = raw else {
+        return Ok(None);
+    };
+    let plain = if let Some(inner) = raw_str.strip_prefix(PROXY_ENC_PREFIX) {
+        let Some(c) = crypto else {
+            return Err(StoreError::Encryption(
+                "encrypted proxy_json (enc:v1:...) found in database, but ANTIDEBOT_ENCRYPTION_KEY is not configured"
+                    .to_owned(),
+            ));
+        };
+        c.decrypt(inner)
+            .map_err(|e| StoreError::Encryption(format!("failed to decrypt proxy_json: {e}")))?
+    } else {
+        raw_str.to_owned()
+    };
+    let spec: ProxySpec = serde_json::from_str(&plain)?;
+    Ok(Some(spec))
+}
+
+fn fetch_profile_by_id(
+    conn: &Connection,
+    id: &str,
+    crypto: Option<&McpCrypto>,
+) -> Result<Option<Profile>, StoreError> {
+    let sql = format!("SELECT {PROFILE_SELECT_COLS} FROM profiles WHERE id = ?1");
+    let raw_opt = conn
+        .query_row(&sql, params![id], row_to_raw_profile)
+        .optional()
+        .map_err(StoreError::Sqlite)?;
+    raw_opt.map(|r| r.into_profile(crypto)).transpose()
+}
+
+struct RawProfileRow {
+    serial: i64,
+    id: String,
+    custom_no: Option<String>,
+    name: String,
+    group_name: String,
+    tags: Vec<String>,
+    notes: String,
+    proxy_json: Option<String>,
+    proxy_error: Option<String>,
+    last_proxy_check: Option<ProxyCheckResult>,
+    fingerprint: FingerprintConfig,
+    fp_expected: Option<ObservedFingerprint>,
+    fp_observed: Option<ObservedFingerprint>,
+    fp_verdict: Option<FingerprintVerdict>,
+    webrtc_policy: WebRtcPolicy,
+    keep_open: bool,
+    extensions: Vec<String>,
+    trashed_at: i64,
+    created_at: i64,
+    updated_at: i64,
+    last_open_at: Option<i64>,
+}
+
+impl RawProfileRow {
+    fn into_profile(self, crypto: Option<&McpCrypto>) -> Result<Profile, StoreError> {
+        let proxy = decode_proxy_json(self.proxy_json.as_deref(), crypto)?;
+        Ok(Profile {
+            id: self.id,
+            serial: self.serial,
+            custom_no: self.custom_no,
+            name: self.name,
+            group_name: self.group_name,
+            tags: self.tags,
+            notes: self.notes,
+            proxy,
+            proxy_error: self.proxy_error,
+            last_proxy_check: self.last_proxy_check,
+            fingerprint: self.fingerprint,
+            fp_expected: self.fp_expected,
+            fp_observed: self.fp_observed,
+            fp_verdict: self.fp_verdict,
+            webrtc_policy: self.webrtc_policy,
+            keep_open: self.keep_open,
+            extensions: self.extensions,
+            trashed_at: self.trashed_at,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            last_open_at: self.last_open_at,
+        })
+    }
+}
+
+fn row_to_raw_profile(row: &Row<'_>) -> rusqlite::Result<RawProfileRow> {
     let serial: i64 = row.get(0)?;
     let id: String = row.get(1)?;
     let custom_no: Option<String> = row.get(2)?;
@@ -1801,10 +1991,6 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
     let last_open_at: Option<i64> = row.get(20)?;
 
     let tags: Vec<String> = parse_json_col(&tags_json, 5)?;
-    let proxy: Option<ProxySpec> = proxy_json
-        .as_deref()
-        .map(|s| parse_json_col(s, 7))
-        .transpose()?;
     let last_proxy_check: Option<ProxyCheckResult> = last_proxy_check_json
         .as_deref()
         .map(|s| parse_json_col(s, 9))
@@ -1825,15 +2011,15 @@ fn row_to_profile(row: &Row<'_>) -> rusqlite::Result<Profile> {
     let webrtc_policy = deserialize_webrtc_policy(&webrtc_policy_str);
     let extensions: Vec<String> = parse_json_col(&extensions_json, 16)?;
 
-    Ok(Profile {
-        id,
+    Ok(RawProfileRow {
         serial,
+        id,
         custom_no,
         name,
         group_name,
         tags,
         notes,
-        proxy,
+        proxy_json,
         proxy_error,
         last_proxy_check,
         fingerprint,
@@ -2473,6 +2659,7 @@ mod tests {
             geo: None,
             attempts: vec![],
             checked_at: 1_700_000_000_000,
+            udp_supported: None,
         };
         let p = store.save_proxy_check(&p.id, &check).unwrap();
         assert_eq!(p.last_proxy_check.as_ref(), Some(&check));
@@ -2681,6 +2868,7 @@ mod tests {
             geo: None,
             attempts: vec![],
             checked_at: 1_700_000_000_000,
+            udp_supported: None,
         };
         let p = store.save_proxy_check(&p.id, &check).unwrap();
         assert_eq!(p.last_proxy_check.as_ref(), Some(&check));
@@ -2766,6 +2954,7 @@ mod tests {
             geo: None,
             attempts: vec![],
             checked_at: 1_700_000_000_000,
+            udp_supported: None,
         }
     }
 
@@ -3047,5 +3236,217 @@ mod tests {
             persisted.user_agent.as_deref(),
             Some("Desktop Client/1.0")
         );
+    }
+
+    #[test]
+    fn transparent_proxy_json_encryption_supports_legacy_plaintext_and_fail_closed_without_key() {
+        let tmp = TempDirGuard::new("store-proxy-enc");
+        let db_path = tmp.path().join("enc.sqlite");
+        let key_a = McpCrypto::from_bytes([0x11u8; 32]);
+        let key_b = McpCrypto::from_bytes([0x22u8; 32]);
+
+        let secret_proxy = ProxySpec {
+            scheme: ProxyScheme::Socks5,
+            host: "secret-isp-proxy.example.net".to_owned(),
+            port: 1080,
+            username: "isp_user_42".to_owned(),
+            password: RedactedString::new("ultra_secret_pw_999"),
+        };
+
+        // 1. Legacy plaintext DB (no key): writes plaintext and reads cleanly
+        {
+            let plain_store = Store::open(&db_path).unwrap();
+            let p = plain_store
+                .create_profile(
+                    ProfileCreateInput {
+                        id: Some("p_legacy_plain".to_owned()),
+                        name: "Legacy Plain".to_owned(),
+                        proxy: Some(secret_proxy.clone()),
+                        ..ProfileCreateInput::default()
+                    },
+                    159,
+                    8,
+                )
+                .unwrap();
+            assert_eq!(p.proxy.as_ref(), Some(&secret_proxy));
+
+            let raw_col: String = plain_store
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT proxy_json FROM profiles WHERE id = 'p_legacy_plain'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(raw_col.starts_with('{'), "without key, proxy_json stays plaintext JSON");
+        }
+
+        // 2. Reopen with encryption key: reads legacy plaintext transparently, writes enc:v1:... for new/updated rows
+        {
+            let enc_store = Store::open_with_crypto(&db_path, Some(key_a.clone())).unwrap();
+            let legacy = enc_store
+                .get_profile("p_legacy_plain")
+                .unwrap()
+                .expect("legacy plaintext row readable with key");
+            assert_eq!(legacy.proxy.as_ref(), Some(&secret_proxy));
+
+            // Updating legacy row transparently upgrades proxy_json to enc:v1:...
+            let upgraded = enc_store
+                .update_profile(
+                    "p_legacy_plain",
+                    ProfileUpdateInput {
+                        notes: Some("upgraded".to_owned()),
+                        ..ProfileUpdateInput::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(upgraded.proxy.as_ref(), Some(&secret_proxy));
+
+            // New profile also writes enc:v1:...
+            let enc_prof = enc_store
+                .create_profile(
+                    ProfileCreateInput {
+                        id: Some("p_encrypted".to_owned()),
+                        name: "Encrypted".to_owned(),
+                        proxy: Some(secret_proxy.clone()),
+                        ..ProfileCreateInput::default()
+                    },
+                    159,
+                    8,
+                )
+                .unwrap();
+            assert_eq!(enc_prof.proxy.as_ref(), Some(&secret_proxy));
+
+            for pid in ["p_legacy_plain", "p_encrypted"] {
+                let raw_col: String = enc_store
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT proxy_json FROM profiles WHERE id = ?1",
+                        params![pid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    raw_col.starts_with("enc:v1:"),
+                    "expected enc:v1:... prefix for {pid}, got {raw_col}"
+                );
+                assert!(!raw_col.contains("secret-isp-proxy"));
+                assert!(!raw_col.contains("isp_user_42"));
+                assert!(!raw_col.contains("ultra_secret_pw_999"));
+            }
+        }
+
+        // 3. Opening encrypted DB without key -> clear StoreError::Encryption
+        {
+            let no_key_store = Store::open(&db_path).unwrap();
+            let err = no_key_store.get_profile("p_encrypted").unwrap_err();
+            assert!(
+                matches!(err, StoreError::Encryption(ref msg) if msg.contains("ANTIDEBOT_ENCRYPTION_KEY")),
+                "missing key must return clear StoreError::Encryption, got: {err:?}"
+            );
+        }
+
+        // 4. Opening encrypted DB with wrong key -> clear StoreError::Encryption
+        {
+            let wrong_key_store = Store::open_with_crypto(&db_path, Some(key_b)).unwrap();
+            let err = wrong_key_store.get_profile("p_encrypted").unwrap_err();
+            assert!(
+                matches!(err, StoreError::Encryption(_)),
+                "wrong key must return StoreError::Encryption, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn save_proxy_check_if_matching_rejects_stale_proxy_and_quarantines_only_fatal_errors() {
+        use crate::models::ProxyFailureReason;
+
+        let store = Store::open_in_memory().unwrap();
+        let proxy_a = sample_proxy();
+        let proxy_b = ProxySpec {
+            host: "nl-proxy.example.com".to_owned(),
+            ..proxy_a.clone()
+        };
+        let p = store
+            .create_profile(
+                ProfileCreateInput {
+                    id: Some("p_atomic_check".to_owned()),
+                    name: "Atomic Check".to_owned(),
+                    proxy: Some(proxy_a.clone()),
+                    ..ProfileCreateInput::default()
+                },
+                159,
+                8,
+            )
+            .unwrap();
+
+        assert!(!store
+            .save_proxy_check_if_matching(&p.id, &proxy_b, &sample_check("9.9.9.9"))
+            .unwrap());
+        assert!(store.get_profile(&p.id).unwrap().unwrap().last_proxy_check.is_none());
+
+        let timeout_check = ProxyCheckResult {
+            status: ProxyStatus::Failed,
+            failure_reason: Some(ProxyFailureReason::Timeout),
+            diagnostic_message: "Timeout reaching de-proxy.example.com".to_owned(),
+            exit_ip: None,
+            direct_ip: None,
+            rotating: false,
+            latency_ms: None,
+            geo: None,
+            attempts: Vec::new(),
+            checked_at: 1000,
+            udp_supported: None,
+        };
+        assert!(store
+            .save_proxy_check_if_matching(&p.id, &proxy_a, &timeout_check)
+            .unwrap());
+        let after_timeout = store.get_profile(&p.id).unwrap().unwrap();
+        assert!(
+            after_timeout.proxy_error.is_none(),
+            "transient Timeout must NOT quarantine profile"
+        );
+        assert!(!after_timeout
+            .last_proxy_check
+            .as_ref()
+            .unwrap()
+            .diagnostic_message
+            .contains("de-proxy.example.com"));
+
+        let dns_check = ProxyCheckResult {
+            failure_reason: Some(ProxyFailureReason::DnsFailed),
+            ..timeout_check.clone()
+        };
+        assert!(store
+            .save_proxy_check_if_matching(&p.id, &proxy_a, &dns_check)
+            .unwrap());
+        assert!(store.get_profile(&p.id).unwrap().unwrap().proxy_error.is_none());
+
+        for fatal in [
+            ProxyFailureReason::AuthenticationFailed,
+            ProxyFailureReason::PaymentRequired,
+            ProxyFailureReason::ForbiddenByProxy,
+            ProxyFailureReason::ProxyBypassed,
+        ] {
+            let fatal_check = ProxyCheckResult {
+                failure_reason: Some(fatal),
+                diagnostic_message: format!("Fatal {fatal:?}"),
+                ..timeout_check.clone()
+            };
+            assert!(store
+                .save_proxy_check_if_matching(&p.id, &proxy_a, &fatal_check)
+                .unwrap());
+            assert!(
+                store.get_profile(&p.id).unwrap().unwrap().proxy_error.is_some(),
+                "fatal {fatal:?} MUST set proxy_error quarantine"
+            );
+        }
+
+        assert!(store
+            .save_proxy_check_if_matching(&p.id, &proxy_a, &sample_check("198.51.100.1"))
+            .unwrap());
+        assert!(store.get_profile(&p.id).unwrap().unwrap().proxy_error.is_none());
     }
 }

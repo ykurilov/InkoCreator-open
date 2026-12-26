@@ -181,14 +181,14 @@ describe("SVG по частям от Nano Banana 3", () => {
 });
 
 describe("GET /files/<key>", () => {
-  it("подписанная ссылка отдаёт файл, кэшируемый навсегда", async () => {
+  it("подписанная ссылка отдаёт файл без длительного кэширования (private, no-store)", async () => {
     const { saved } = await saveOne();
     const url = signedUrl(config, saved.thumbKey);
     expect(url).toMatch(/^\/files\/u\/.+\?exp=\d+&sig=[\w-]+$/);
     const response = await app.request(url);
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("image/webp");
-    expect(response.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect((await response.arrayBuffer()).byteLength).toBeGreaterThan(0);
   });
 
@@ -244,7 +244,7 @@ describe("GET /files/<key> с Range (видео)", () => {
     expect(response.headers.get("accept-ranges")).toBe("bytes");
     expect(response.headers.get("content-type")).toBe("video/mp4");
     expect(response.headers.get("content-length")).toBe("1000");
-    expect(response.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
     expect(Buffer.from(await response.arrayBuffer()).equals(body)).toBe(true);
   });
 

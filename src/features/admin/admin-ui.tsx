@@ -100,7 +100,7 @@ export function AccessEndFields({ label, value, onChange, disabled, clearable }:
         </div>
         <div className="min-w-0 flex-[1_1_8rem]">
           <TextField label="Время окончания" type="time" value={value.time} disabled={disabled || !value.date}
-            onChange={(e) => onChange({ ...value, time: e.target.value })}
+            onChange={(e) => onChange({ date: value.date, time: e.target.value })}
             error={value.date && !iso ? "Укажите время" : undefined} />
         </div>
       </div>

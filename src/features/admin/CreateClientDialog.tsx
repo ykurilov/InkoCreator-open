@@ -2,7 +2,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState, type FormEvent } from "react";
 import { currencySymbol, displayCredits, moneyCredits, type Currency } from "@shared/credit-display";
 import { CurrencyFields, currencyNames, defaultCreditRate } from "./CurrencyFields";
-import { SegmentedControl, Banner, Button, Dialog, TextField } from "@ykurilov/ds-react";
+import { SegmentedControl, Banner, Button, Dialog, Switch, TextField } from "@ykurilov/ds-react";
 import { Link, useLocation } from "wouter";
 import { MAX_GRANT, type AdminUser, type CreateUserBody } from "@shared/api/admin";
 import { PASSWORD_MIN_LENGTH } from "@shared/password-rules";
@@ -28,6 +28,7 @@ function CreateClientForm({ onClose, onCreated }: { onClose(): void; onCreated(u
   const [linked, setLinked] = useState(false);
   const accessUntil = accessEndIso(end);
   const [money, setMoney] = useState(false);
+  const [mcpEnabled, setMcpEnabled] = useState(false);
   const [form, setForm] = useState(() => ({
     email: "",
     name: "",
@@ -74,6 +75,7 @@ function CreateClientForm({ onClose, onCreated }: { onClose(): void; onCreated(u
     creditScale: rate,
     creditCurrency: currency || null,
     accessUntil,
+    mcpEnabled,
     grant: amount
       ? {
           amount,
@@ -252,6 +254,13 @@ function CreateClientForm({ onClose, onCreated }: { onClose(): void; onCreated(u
           </fieldset>
 
           <TextField label="Имя" hint="Необязательно" autoComplete="off" value={form.name} onChange={(e) => set("name")(e.target.value)} />
+
+          <div className="flex flex-col gap-1">
+            <Switch checked={mcpEnabled} onCheckedChange={setMcpEnabled} data-testid="create-client-mcp-switch">
+              Доступ к ИИ-агенту (MCP)
+            </Switch>
+            <p className="m-0 text-xs text-[var(--yk-muted)]">Можно включить сразу или позже в карточке клиента</p>
+          </div>
         </fieldset>
         <ErrorBanner error={create.error} />
       </form>

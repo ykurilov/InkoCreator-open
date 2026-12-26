@@ -33,6 +33,10 @@ pub const POST_STOP_CACHE_DIRS: &[&str] = &[
 pub const SERVICE_WORKER_CACHE_DIR: &str = "Default/Service Worker/CacheStorage";
 pub const SERVICE_WORKER_CACHE_LIMIT_BYTES: u64 = 50 * 1024 * 1024;
 
+/// Marker file written when `antidebot` automatically blocks geolocation in `Preferences`
+/// (profile behind proxy without coordinates), so a user's manual `geolocation = 2` is never cleared.
+pub const GEO_BLOCKED_MARKER_FILENAME: &str = ".antidebot-geo-blocked";
+
 const PREFS_FILES_TO_REPAIR: &[&str] = &["Default/Preferences", "Default/Secure Preferences"];
 
 const RESTORABLE_SESSION_PATHS: &[&str] = &[
@@ -167,12 +171,17 @@ pub fn clear_stale_profile_state(user_data_dir: &Path) -> io::Result<()> {
 ///    - `profile.exit_type = "Normal"`, `profile.exited_cleanly = true`
 ///    - `webrtc.ip_handling_policy = webrtc_policy.as_chromium_flag_value()`
 ///    - `intl.accept_languages = languages.join(",")` (when non-empty)
-///    - `signin.allowed_on_next_startup = false` (when `disable_browser_signin == true`).
+///    - `signin.allowed_on_next_startup = false` (when `disable_browser_signin == true`)
+///    - `dns_prefetching.enabled = false` & `dns_over_https.mode = "off"` (when `has_proxy == true`)
+///    - `profile.default_content_setting_values.geolocation = 2` (when `block_geolocation == true`,
+///      tracked via marker file so user-set manual `2` is never cleared when toggled back).
 pub fn prepare_profile_preferences(
     user_data_dir: &Path,
     webrtc_policy: WebRtcPolicy,
     languages: &[String],
     disable_browser_signin: bool,
+    has_proxy: bool,
+    block_geolocation: bool,
 ) -> io::Result<()> {
     repair_corrupt_prefs(user_data_dir)?;
     clear_stale_profile_state(user_data_dir)?;
@@ -210,8 +219,43 @@ pub fn prepare_profile_preferences(
         signin_obj.insert("allowed_on_next_startup".to_owned(), Value::Bool(false));
     }
 
+    if has_proxy {
+        let dns_prefetch_obj = ensure_nested_object(&mut root, "dns_prefetching");
+        dns_prefetch_obj.insert("enabled".to_owned(), Value::Bool(false));
+        let doh_obj = ensure_nested_object(&mut root, "dns_over_https");
+        doh_obj.insert("mode".to_owned(), Value::String("off".to_owned()));
+    }
+
+    let geo_marker = user_data_dir.join(GEO_BLOCKED_MARKER_FILENAME);
+    let mut remove_geo_marker_after_write = false;
+    if block_geolocation {
+        let profile_obj = ensure_nested_object(&mut root, "profile");
+        let defaults = ensure_nested_object(profile_obj, "default_content_setting_values");
+        let already_blocked = defaults.get("geolocation").and_then(Value::as_i64) == Some(2);
+        if !already_blocked {
+            defaults.insert("geolocation".to_owned(), Value::Number(2.into()));
+            write_file_atomic(&geo_marker, b"1")?;
+        }
+    } else if geo_marker.is_file() {
+        if let Some(defaults) = root
+            .get_mut("profile")
+            .and_then(Value::as_object_mut)
+            .and_then(|p| p.get_mut("default_content_setting_values"))
+            .and_then(Value::as_object_mut)
+        {
+            if defaults.get("geolocation").and_then(Value::as_i64) == Some(2) {
+                defaults.remove("geolocation");
+            }
+        }
+        remove_geo_marker_after_write = true;
+    }
+
     let encoded = serialize_prefs(&root)?;
-    write_file_atomic(&prefs_path, &encoded)
+    write_file_atomic(&prefs_path, &encoded)?;
+    if remove_geo_marker_after_write {
+        let _ = fs::remove_file(&geo_marker);
+    }
+    Ok(())
 }
 
 /// Returns `true` if `user_data_dir` already contains Chromium session artifacts
@@ -471,6 +515,8 @@ mod tests {
             WebRtcPolicy::DisableNonProxiedUdp,
             &["en-US".to_owned(), "en".to_owned()],
             true,
+            true,
+            false,
         )
         .expect("prepare prefs");
 
@@ -480,8 +526,73 @@ mod tests {
         assert_eq!(parsed["intl"]["accept_languages"], "en-US,en");
         assert_eq!(parsed["webrtc"]["ip_handling_policy"], "disable_non_proxied_udp");
         assert_eq!(parsed["signin"]["allowed_on_next_startup"], false);
+        assert_eq!(parsed["dns_prefetching"]["enabled"], false);
+        assert_eq!(parsed["dns_over_https"]["mode"], "off");
+        assert!(parsed["profile"].get("default_content_setting_values").is_none());
         assert_eq!(parsed["profile"]["exit_type"], "Normal");
         assert_eq!(parsed["profile"]["exited_cleanly"], true);
+
+        // Blocking real geolocation sets geolocation=2 + marker, and removes it when toggled off
+        prepare_profile_preferences(
+            tmp.path(),
+            WebRtcPolicy::DisableNonProxiedUdp,
+            &["en-US".to_owned()],
+            true,
+            true,
+            true,
+        )
+        .expect("block geo");
+        let blocked: Value = serde_json::from_str(&fs::read_to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(
+            blocked["profile"]["default_content_setting_values"]["geolocation"],
+            serde_json::json!(2)
+        );
+        assert!(tmp.path().join(GEO_BLOCKED_MARKER_FILENAME).is_file());
+
+        prepare_profile_preferences(
+            tmp.path(),
+            WebRtcPolicy::DisableNonProxiedUdp,
+            &["en-US".to_owned()],
+            true,
+            true,
+            false,
+        )
+        .expect("unblock geo");
+        let unblocked: Value = serde_json::from_str(&fs::read_to_string(&prefs).unwrap()).unwrap();
+        assert!(unblocked["profile"]["default_content_setting_values"]
+            .get("geolocation")
+            .is_none());
+        assert!(!tmp.path().join(GEO_BLOCKED_MARKER_FILENAME).exists());
+
+        // User-set manual geolocation=2 (without marker) must NEVER be cleared
+        let mut manual_prefs = unblocked;
+        manual_prefs["profile"]["default_content_setting_values"]["geolocation"] =
+            serde_json::json!(2);
+        fs::write(&prefs, serde_json::to_vec(&manual_prefs).unwrap()).unwrap();
+        prepare_profile_preferences(
+            tmp.path(),
+            WebRtcPolicy::DisableNonProxiedUdp,
+            &["en-US".to_owned()],
+            true,
+            true,
+            true,
+        )
+        .expect("keep manual geo=2");
+        assert!(!tmp.path().join(GEO_BLOCKED_MARKER_FILENAME).exists());
+        prepare_profile_preferences(
+            tmp.path(),
+            WebRtcPolicy::DisableNonProxiedUdp,
+            &["en-US".to_owned()],
+            true,
+            true,
+            false,
+        )
+        .expect("preserve manual geo=2 on false");
+        let preserved: Value = serde_json::from_str(&fs::read_to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(
+            preserved["profile"]["default_content_setting_values"]["geolocation"],
+            serde_json::json!(2)
+        );
     }
 
     #[test]

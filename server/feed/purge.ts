@@ -196,7 +196,7 @@ async function expireOneVideo(deps: AppDeps, id: string, cutoff: Date): Promise<
     }
   }
   return withTransaction(deps.db, async (tx) => {
-    const [row] = await tx.select().from(results).where(and(eq(results.id, id), expiredVideoWhere(cutoff))).for("update", { skipLocked: true });
+    const [row] = await tx.select().from(results).where(and(eq(results.id, id), expiredVideoWhere(cutoff))).for("update");
     if (!row || row.originalKey !== candidate.originalKey || row.clipKey !== candidate.clipKey) return false;
     await tx.update(results).set({ originalKey: null, clipKey: null, fileExpiredAt: deps.clock.now() }).where(eq(results.id, id));
     tx.afterCommit(async () => {

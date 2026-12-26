@@ -1,5 +1,5 @@
 // Фоновый цикл генераций: отправка задач, опрос статусов, мягкая остановка.
-import { and, asc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { videoCatalogFor } from "@shared/video-models";
 import { editOf, editTaskInputs, type EditTaskInputs } from "../brush-edit/index.ts";
 import type { Notifier } from "../db/notify.ts";
@@ -34,8 +34,39 @@ export const POLL_TIMING: PollTiming = { firstMs: POLL_FIRST_MS, stepMs: POLL_ST
 export const MEDIA_RETRY_MS = 10_000, MISSING_ADAPTER_RETRY_MS = 10_000, LOST_TASK_MISSES = 3, LOST_TASK_GRACE_MS = 2 * 60_000;
 export const SUBMIT_SETTLE_MS = REQUEST_TIMEOUT_MS + 15_000, SETTLE_RESERVE_MS = 30_000, SETTLE_RETRY_MS = 2000;
 export const SAFETY_SWEEP_MS = 60_000;
+export const SUBMIT_BATCH_LIMIT = 200;
 export const GENERATION_WORK_CHANNEL = "inko_generation_work";
 export const announceWork = (signals: Notifier | undefined): void => { signals?.notify(GENERATION_WORK_CHANNEL, ""); };
+
+export function reportProviderPriceMismatch(
+  generation: Pick<GenerationRow, "id" | "userId" | "modelId" | "provider" | "pricePerImage" | "count">,
+  expectedCredits: number,
+  actualProviderCredits: number,
+  details: Record<string, unknown> = {},
+): void {
+  if (!Number.isFinite(actualProviderCredits) || actualProviderCredits <= 0) return;
+  if (actualProviderCredits === expectedCredits) return;
+  logWarning(
+    "generation.provider_price_mismatch",
+    `фактическая стоимость у поставщика (${actualProviderCredits} кр.) отличается от ожидаемой (${expectedCredits} кр.)`,
+    {
+      module: "generation/jobs",
+      generationId: generation.id,
+      userId: generation.userId,
+      model: generation.modelId,
+      provider: generation.provider,
+      credits: expectedCredits,
+      money: true,
+      details: {
+        expectedCredits,
+        actualProviderCredits,
+        model: generation.modelId,
+        generationId: generation.id,
+        ...details,
+      },
+    },
+  );
+}
 
 const realTimers: JobTimers = { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (h) => clearTimeout(h as NodeJS.Timeout) };
 type GenerationRow = typeof generations.$inferSelect;
@@ -112,8 +143,27 @@ export function createGenerationJobs(deps: JobsDeps) {
   };
   deps = { ...deps, background: track };
 
-  const notBefore = new Map<string, number>(), taskDue = new Map<string, number>(), pollBackoffUntil = new Map<string, number>(), missingStreak = new Map<string, number>();
-  const sendingNow = new Set<string>(), skippedProviderless = new Set<string>(), sendFailed = new Set<string>(), acceptingVideos = new Set<string>();
+  const notBefore = new Map<string, number>(), taskDue = new Map<string, number>(), submitPollDue = new Map<string, number>(), pollBackoffUntil = new Map<string, number>(), missingStreak = new Map<string, number>();
+  const sendingNow = new Set<string>(), skippedProviderless = new Set<string>(), sendFailed = new Set<string>(), acceptingVideos = new Set<string>(), pollingNow = new Set<string>();
+  const eventKey = (e: ProviderEvent): string =>
+    e.kind === "image" ? `image:${e.taskId}:${e.imageId}` :
+    e.kind === "video" ? `video:${e.taskId}:${e.videoId}` :
+    e.kind === "failed" ? `failed:${e.taskId}:${e.code}` :
+    `${e.kind}:${e.taskId}`;
+  const loggedPriceMismatches = new Set<string>();
+  const notePriceMismatch = (
+    gen: Pick<GenerationRow, "id" | "userId" | "modelId" | "provider" | "pricePerImage" | "count">,
+    task: Pick<ProviderTask, "id" | "variantIndex">,
+    actualProviderCredits: number,
+  ) => {
+    const expectedCredits = task.variantIndex !== null ? gen.pricePerImage : gen.pricePerImage * gen.count;
+    if (actualProviderCredits === expectedCredits) return;
+    const dedupeKey = `${task.id}:${actualProviderCredits}`;
+    if (loggedPriceMismatches.has(dedupeKey)) return;
+    if (loggedPriceMismatches.size >= 5_000) loggedPriceMismatches.clear();
+    loggedPriceMismatches.add(dedupeKey);
+    reportProviderPriceMismatch(gen, expectedCredits, actualProviderCredits, { providerTaskId: task.id, variantIndex: task.variantIndex });
+  };
   const submitSlot = createSlot(timers, nowMs), pollSlot = createSlot(timers, nowMs);
   const schedulePoll = (ms: number) => pollSlot.schedule(ms, () => track(pollPass()));
   const groupKeyOf = (provider: GenerationRow["provider"], keySetId: string | null) => `${provider}|${keySetId ?? ""}`;
@@ -139,25 +189,67 @@ export function createGenerationJobs(deps: JobsDeps) {
       do {
         submitAgain = false;
         await expireOverdue();
-        const queued = await db.select().from(generations).where(eq(generations.status, "queued")).orderBy(asc(generations.id));
-        const now = nowMs(), queuedIds = new Set(queued.map((g) => g.id));
-        await loadKeySets(queued.map((g) => g.keySetId));
-        for (const id of skippedProviderless) if (!queuedIds.has(id)) skippedProviderless.delete(id);
+        let cursor: { createdAt: Date; id: string } | null = null;
+        let dispatched = 0;
+        let exhausted = false;
+        const seenQueuedIds = new Set<string>();
 
-        for (const g of queued) {
-          if (sendingNow.has(g.id)) continue;
-          if (!adapterOf(g.provider, g.keySetId)) {
-            if (g.provider === "local") continue;
-            if (!skippedProviderless.has(g.id)) {
-              skippedProviderless.add(g.id);
-              logWarning("generation.provider_missing", `поставщик ${g.provider} не подключён у этой копии или в наборе ключей генерации: работу отправит другая копия или закроет срок`, { ...generationLogFields(deps, g, "generation/jobs"), details: { keySetId: g.keySetId } });
-            }
-            if (!stopped && !leaving) submitSlot.schedule(Math.max(0, Math.min(MISSING_ADAPTER_RETRY_MS, g.deadlineAt.getTime() - now)), kick);
-            continue;
+        while (dispatched < SUBMIT_BATCH_LIMIT && !stopped && !leaving) {
+          const batch: GenerationRow[] = await db
+            .select()
+            .from(generations)
+            .where(
+              cursor
+                ? and(
+                    eq(generations.status, "queued"),
+                    or(gt(generations.createdAt, cursor.createdAt), and(eq(generations.createdAt, cursor.createdAt), gt(generations.id, cursor.id))),
+                  )
+                : eq(generations.status, "queued"),
+            )
+            .orderBy(asc(generations.createdAt), asc(generations.id))
+            .limit(SUBMIT_BATCH_LIMIT);
+          if (batch.length === 0) {
+            exhausted = true;
+            break;
           }
-          const after = Math.max(notBefore.get(g.id) ?? 0, retryAfterMsOf(g.params));
-          if (after <= now) track(submitOne(g).catch(retryAfterFailure));
-          else submitSlot.schedule(Math.max(0, Math.min(after, g.deadlineAt.getTime()) - now), kick);
+          const last = batch[batch.length - 1]!;
+          cursor = { createdAt: last.createdAt, id: last.id };
+          const now = nowMs();
+          for (const g of batch) seenQueuedIds.add(g.id);
+          await loadKeySets(batch.map((g) => g.keySetId));
+
+          let brokeEarly = false;
+          for (const g of batch) {
+            if (dispatched >= SUBMIT_BATCH_LIMIT || stopped || leaving) {
+              brokeEarly = true;
+              break;
+            }
+            if (sendingNow.has(g.id)) continue;
+            if (!adapterOf(g.provider, g.keySetId)) {
+              if (g.provider === "local") continue;
+              if (!skippedProviderless.has(g.id)) {
+                skippedProviderless.add(g.id);
+                logWarning("generation.provider_missing", `поставщик ${g.provider} не подключён у этой копии или в наборе ключей генерации: работу отправит другая копия или закроет срок`, { ...generationLogFields(deps, g, "generation/jobs"), details: { keySetId: g.keySetId } });
+              }
+              if (!stopped && !leaving) submitSlot.schedule(Math.max(0, Math.min(MISSING_ADAPTER_RETRY_MS, g.deadlineAt.getTime() - now)), kick);
+              continue;
+            }
+            const after = Math.max(notBefore.get(g.id) ?? 0, retryAfterMsOf(g.params));
+            if (after <= now) { dispatched += 1; track(submitOne(g).catch(retryAfterFailure)); }
+            else submitSlot.schedule(Math.max(0, Math.min(after, g.deadlineAt.getTime()) - now), kick);
+          }
+
+          if (!brokeEarly && batch.length < SUBMIT_BATCH_LIMIT) {
+            exhausted = true;
+            break;
+          }
+        }
+
+        if (exhausted) {
+          for (const id of skippedProviderless) if (!seenQueuedIds.has(id)) skippedProviderless.delete(id);
+        }
+        if (!exhausted && dispatched > 0 && !stopped && !leaving) {
+          submitSlot.schedule(poll.firstMs, kick);
         }
       } while (submitAgain && !stopped && !leaving);
     } finally { submitting = false; }
@@ -323,7 +415,17 @@ export function createGenerationJobs(deps: JobsDeps) {
     try {
       const count = row.variantIndex !== null ? 1 : row.attempt > 1 ? Math.max(1, await pendingVariantCount(deps, generation.id)) : generation.count;
       const payload = { ...task, taskId: row.idempotencyKey, count };
-      outcome = await adapter.submit(payload, { beforeSubmit: () => confirmActiveBeforeSubmit(row), touch: async () => { await touchSubmitting(row); } });
+      outcome = await adapter.submit(payload, {
+        beforeSubmit: () => confirmActiveBeforeSubmit(row),
+        touch: async () => { await touchSubmitting(row); },
+        onExternalId: async (externalId) => {
+          await db
+            .update(providerTasks)
+            .set({ externalId })
+            .where(and(eq(providerTasks.id, row.id), eq(providerTasks.status, "submitting")));
+        },
+        onActualProviderCredits: (actual) => notePriceMismatch(generation, row, actual),
+      });
     } catch (error) {
       logWarning("generation.submit_uncertain", error, { ...fields, details: { key: row.idempotencyKey } });
       sendFailed.add(row.id);
@@ -356,7 +458,16 @@ export function createGenerationJobs(deps: JobsDeps) {
       return { kind: "accepted" };
     }
     if (outcome.kind === "retry_later") {
-      await setTaskStatus(deps, row.id, { status: "queued", ...(outcome.renewKey && { idempotencyKey: renewedKey(row.idempotencyKey) }) }, ["submitting"]);
+      await setTaskStatus(
+        deps,
+        row.id,
+        {
+          status: "queued",
+          ...(adapter.taskIds === "theirs" ? { externalId: null } : {}),
+          ...(outcome.renewKey && { idempotencyKey: renewedKey(row.idempotencyKey) }),
+        },
+        ["submitting"],
+      );
       return { kind: "retry_later", afterMs: outcome.afterMs };
     }
     if (outcome.kind === "rejected") { await failTaskAndTarget(row, outcome.code, outcome.message); return { kind: "rejected" }; }
@@ -389,12 +500,25 @@ export function createGenerationJobs(deps: JobsDeps) {
 
   async function verifySubmitting(): Promise<void> {
     const settledBefore = nowMs() - SUBMIT_SETTLE_MS;
-    const rows = await db.select({ task: providerTasks, kind: generations.kind, generationSubmittedAt: generations.submittedAt, generationKeySetId: generations.keySetId })
+    const rows = await db
+      .select({
+        task: providerTasks,
+        kind: generations.kind,
+        generationSubmittedAt: generations.submittedAt,
+        generationKeySetId: generations.keySetId,
+        userId: generations.userId,
+        modelId: generations.modelId,
+        provider: generations.provider,
+        pricePerImage: generations.pricePerImage,
+        count: generations.count,
+      })
       .from(providerTasks).innerJoin(generations, eq(generations.id, providerTasks.generationId))
       .where(and(eq(providerTasks.status, "submitting"), eq(generations.status, "submitting")))
       .then((found) => found.map(withGenerationKeySet));
+    const at = nowMs();
     const present = new Set(rows.map(({ task }) => task.id));
     for (const id of sendFailed) if (!present.has(id)) sendFailed.delete(id);
+    for (const [id, until] of submitPollDue) if (!present.has(id) || until <= at) submitPollDue.delete(id);
     const candidates = rows
       .filter(({ task, generationSubmittedAt }) => !sendingNow.has(task.generationId) && (sendFailed.has(task.id) || ((task.submittedAt ?? generationSubmittedAt)?.getTime() ?? 0) <= settledBefore));
     if (!candidates.length) return;
@@ -436,31 +560,113 @@ export function createGenerationJobs(deps: JobsDeps) {
         stillUnnumbered.push(task);
       }
       if (adapter.uncertainSubmit === "fail") lost.push(...stillUnnumbered); else requeue.push(...stillUnnumbered);
-      const checked = group.filter(({ task }) => task.externalId !== null);
-      if (!checked.length || (pollBackoffUntil.get(groupKey) ?? 0) > nowMs()) continue;
-      let events: ProviderEvent[];
+      const pollAt = nowMs();
+      const checked = group.filter(({ task }) => task.externalId !== null && !pollingNow.has(task.id) && (submitPollDue.get(task.id) ?? 0) <= pollAt);
+      if (!checked.length || (pollBackoffUntil.get(groupKey) ?? 0) > pollAt) continue;
+      const checkedByExtId = new Map(checked.map((r) => [r.task.externalId!, r]));
+      const handledByCallback = new Set<string>();
+      const seenExtIds = new Set<string>();
+      const erroredTaskIds = new Set<string>();
+      for (const { task } of checked) pollingNow.add(task.id);
       try {
-        events = await adapter.poll(checked.map(({ task }) => task.externalId!), {
-          verifyUnknown: true,
-          kinds: new Map(checked.map(({ task, kind }) => [task.externalId!, kind])),
-          onBackoff: (ms) => setGroupBackoff(groupKey, ms),
-          readSyncEvent: (id) => readMcpSyncEvent(deps.config, id),
-        });
+        let events: ProviderEvent[], hadBackoff = false;
+        try {
+          events = await adapter.poll(checked.map(({ task }) => task.externalId!), {
+            verifyUnknown: true,
+            kinds: new Map(checked.map(({ task, kind }) => [task.externalId!, kind])),
+            onBackoff: (ms) => { hadBackoff = true; setGroupBackoff(groupKey, ms); },
+            onEvent: async (event) => {
+              seenExtIds.add(event.taskId);
+              if (event.kind === "unknown_task") return;
+              const hit = checkedByExtId.get(event.taskId);
+              if (hit) missingStreak.delete(hit.task.id);
+              handledByCallback.add(eventKey(event));
+              await acceptProviderEvents(deps, [event], adapter, { keySetId: group[0]!.task.keySetId });
+            },
+            onTaskError: (extId, retryAfterMs) => {
+              const hit = checkedByExtId.get(extId);
+              if (!hit) return;
+              erroredTaskIds.add(hit.task.id);
+              const dueAt = nowMs() + Math.max(0, retryAfterMs);
+              if (dueAt > (submitPollDue.get(hit.task.id) ?? 0)) submitPollDue.set(hit.task.id, dueAt);
+            },
+            readSyncEvent: (id) => readMcpSyncEvent(deps.config, id),
+            onActualProviderCredits: (extId, actual) => {
+              const hit = checkedByExtId.get(extId);
+              if (hit) notePriceMismatch({ id: hit.task.generationId, userId: hit.userId, modelId: hit.modelId, provider: hit.provider, pricePerImage: hit.pricePerImage, count: hit.count }, hit.task, actual);
+            },
+          });
+        } catch (error) {
+          if (error instanceof ProviderPollError) {
+            if (error.abortBatch) {
+              setGroupBackoff(groupKey, error.retryAfterMs);
+            } else {
+              const dueAt = nowMs() + Math.max(0, error.retryAfterMs);
+              for (const { task } of checked) {
+                if (erroredTaskIds.has(task.id) || seenExtIds.has(task.externalId!)) continue;
+                if (dueAt > (submitPollDue.get(task.id) ?? 0)) submitPollDue.set(task.id, dueAt);
+              }
+            }
+            continue;
+          }
+          throw error;
+        }
+        const checkedAt = nowMs();
+        for (const e of events) seenExtIds.add(e.taskId);
+        if (!hadBackoff) {
+          for (const { task } of checked) {
+            if (!seenExtIds.has(task.externalId!) && !erroredTaskIds.has(task.id)) {
+              const dueAt = checkedAt + poll.maxMs;
+              if (dueAt > (submitPollDue.get(task.id) ?? 0)) submitPollDue.set(task.id, dueAt);
+            }
+          }
+        }
+        const unknown = new Set(events.flatMap((e) => (e.kind === "unknown_task" ? [e.taskId] : [])));
+        for (const { task, generationSubmittedAt } of checked) {
+          if (!unknown.has(task.externalId!)) {
+            if (seenExtIds.has(task.externalId!)) missingStreak.delete(task.id);
+            continue;
+          }
+          if (adapter.uncertainSubmit === "fail") {
+            const misses = (missingStreak.get(task.id) ?? 0) + 1;
+            missingStreak.set(task.id, misses);
+            const sentAt = (task.submittedAt ?? generationSubmittedAt ?? task.createdAt)?.getTime() ?? checkedAt;
+            if (misses >= LOST_TASK_MISSES && checkedAt - sentAt >= LOST_TASK_GRACE_MS) {
+              missingStreak.delete(task.id);
+              lost.push(task);
+            }
+          } else {
+            requeue.push(task);
+          }
+        }
+        if (missingStreak.size > 10_000) missingStreak.clear();
+        const remaining = events.filter((e) => e.kind !== "unknown_task" && !handledByCallback.has(eventKey(e)));
+        if (remaining.length) await acceptProviderEvents(deps, remaining, adapter, { keySetId: group[0]!.task.keySetId });
+      } finally {
+        for (const { task } of checked) pollingNow.delete(task.id);
       }
-      catch (error) { if (error instanceof ProviderPollError) { setGroupBackoff(groupKey, error.retryAfterMs); continue; } throw error; }
-      const unknown = new Set(events.flatMap((e) => (e.kind === "unknown_task" ? [e.taskId] : [])));
-      requeue.push(...checked.filter(({ task }) => unknown.has(task.externalId!)).map(({ task }) => task));
-      await acceptProviderEvents(deps, events.filter((e) => e.kind !== "unknown_task"), adapter, { keySetId: group[0]!.task.keySetId });
     }
-    for (const task of requeue) { await setTaskStatus(deps, task.id, { status: "queued" }, ["submitting"]); sendFailed.delete(task.id); }
+    for (const task of requeue) {
+      const adapter = adapterOf(task.provider, task.keySetId);
+      await setTaskStatus(deps, task.id, { status: "queued", ...(adapter?.taskIds === "theirs" ? { externalId: null } : {}) }, ["submitting"]);
+      sendFailed.delete(task.id);
+      submitPollDue.delete(task.id);
+      missingStreak.delete(task.id);
+    }
     const settledBeforeDate = new Date(settledBefore);
+    const lostGraceBeforeDate = new Date(nowMs() - LOST_TASK_GRACE_MS);
     for (const task of lost) {
       const wasLocalFail = sendFailed.has(task.id);
-      const staleWhere = wasLocalFail
-        ? and(eq(providerTasks.id, task.id), eq(providerTasks.status, "submitting"), isNull(providerTasks.externalId))
-        : and(eq(providerTasks.id, task.id), eq(providerTasks.status, "submitting"), isNull(providerTasks.externalId), or(isNull(providerTasks.submittedAt), lte(providerTasks.submittedAt, settledBeforeDate)));
+      const staleWhere =
+        task.externalId === null
+          ? wasLocalFail
+            ? and(eq(providerTasks.id, task.id), eq(providerTasks.status, "submitting"), isNull(providerTasks.externalId))
+            : and(eq(providerTasks.id, task.id), eq(providerTasks.status, "submitting"), isNull(providerTasks.externalId), or(isNull(providerTasks.submittedAt), lte(providerTasks.submittedAt, settledBeforeDate)))
+          : and(eq(providerTasks.id, task.id), eq(providerTasks.status, "submitting"), eq(providerTasks.externalId, task.externalId), or(isNull(providerTasks.submittedAt), lte(providerTasks.submittedAt, lostGraceBeforeDate)));
       const [marked] = await db.update(providerTasks).set({ status: "failed", errorCode: "provider_unavailable", completedAt: deps.clock.now() }).where(staleWhere).returning({ id: providerTasks.id });
       sendFailed.delete(task.id);
+      submitPollDue.delete(task.id);
+      missingStreak.delete(task.id);
       if (!marked) continue;
       const msg = `${task.provider}: неясно, принята ли задача; повтор мог бы создать вторую платную генерацию`;
       logError("generation.submit_uncertain", msg, { module: "generation/jobs", generationId: task.generationId, provider: task.provider, money: true, details: { key: task.idempotencyKey, variantIndex: task.variantIndex } });
@@ -475,9 +681,25 @@ export function createGenerationJobs(deps: JobsDeps) {
 
   const lateVideoWhere = () => and(eq(generations.kind, "video"), inArray(generations.status, ["failed", "partial"]), gt(generations.lateWatchUntil, deps.clock.now()));
   const runningTasks = () =>
-    db.select({ task: providerTasks, kind: generations.kind, status: generations.status, generationSubmittedAt: generations.submittedAt, generationKeySetId: generations.keySetId })
+    db.select({
+      task: providerTasks,
+      kind: generations.kind,
+      status: generations.status,
+      generationSubmittedAt: generations.submittedAt,
+      generationKeySetId: generations.keySetId,
+      userId: generations.userId,
+      modelId: generations.modelId,
+      provider: generations.provider,
+      pricePerImage: generations.pricePerImage,
+      count: generations.count,
+    })
       .from(providerTasks).innerJoin(generations, eq(generations.id, providerTasks.generationId))
-      .where(and(eq(providerTasks.status, "running"), or(inArray(generations.status, ACTIVE_STATUSES), lateVideoWhere())))
+      .where(
+        or(
+          and(eq(providerTasks.status, "running"), inArray(generations.status, ACTIVE_STATUSES)),
+          and(inArray(providerTasks.status, ["running", "submitting"]), isNotNull(providerTasks.externalId), lateVideoWhere()),
+        ),
+      )
       .then((found) => found.map(withGenerationKeySet));
 
   function pollInterval(row: Awaited<ReturnType<typeof runningTasks>>[number], at: number): number | null {
@@ -510,35 +732,101 @@ export function createGenerationJobs(deps: JobsDeps) {
     for (const id of taskDue.keys()) if (!present.has(id)) taskDue.delete(id);
     for (const [key, until] of pollBackoffUntil) if (until <= at) pollBackoffUntil.delete(key);
     await loadKeySets(rows.map(({ task }) => task.keySetId));
-    const due = rows.filter(({ task }) => task.externalId !== null && adapterOf(task.provider, task.keySetId) && !acceptingVideos.has(task.id) && (pollBackoffUntil.get(groupKeyOf(task.provider, task.keySetId)) ?? 0) <= at && (taskDue.get(task.id) ?? at) <= at);
+    const due = rows.filter(
+      ({ task }) =>
+        task.externalId !== null &&
+        adapterOf(task.provider, task.keySetId) &&
+        !acceptingVideos.has(task.id) &&
+        !pollingNow.has(task.id) &&
+        (pollBackoffUntil.get(groupKeyOf(task.provider, task.keySetId)) ?? 0) <= at &&
+        (taskDue.get(task.id) ?? at) <= at,
+    );
     if (!due.length) return;
 
     const outcomes = await Promise.allSettled(
       [...groupBy(due, (r) => groupKeyOf(r.task.provider, r.task.keySetId)).entries()].map(async ([groupKey, group]) => {
         const { provider, keySetId } = group[0]!.task, adapter = adapterOf(provider, keySetId)!;
-        let events: ProviderEvent[], hadBackoff = false;
-        try {
-          const raw = await adapter.poll(group.map(({ task }) => task.externalId!), {
-            kinds: new Map(group.map(({ task, kind }) => [task.externalId!, kind])),
-            onBackoff: (ms) => { hadBackoff = true; setGroupBackoff(groupKey, ms); },
-            readSyncEvent: (id) => readMcpSyncEvent(deps.config, id),
-          });
-          events = lostAsFailed(adapter, raw, group, nowMs());
-        } catch (error) { if (error instanceof ProviderPollError) { setGroupBackoff(groupKey, error.retryAfterMs); return; } throw error; }
-        const polledAt = nowMs(), seenIds = hadBackoff ? new Set(events.map((e) => e.taskId)) : null;
-        for (const row of group) {
-          if (seenIds && !seenIds.has(row.task.externalId!)) continue;
-          const interval = pollInterval(row, polledAt);
-          if (interval !== null) taskDue.set(row.task.id, polledAt + interval);
-        }
+        const groupByExtId = new Map(group.map((r) => [r.task.externalId!, r]));
         const rowOf = new Map(group.map(({ task }) => [task.externalId!, task.id]));
-        const videoTasks = new Set(events.flatMap((e) => (e.kind === "video" ? [e.taskId] : [])));
-        for (const extId of videoTasks) {
-          const rowId = rowOf.get(extId) ?? extId;
-          acceptingVideos.add(rowId);
-          track(acceptProviderEvents(deps, events.filter((e) => e.taskId === extId), adapter, { keySetId }).then(() => undefined).finally(() => acceptingVideos.delete(rowId)));
+        const handledByCallback = new Set<string>();
+        const seenExtIds = new Set<string>();
+        const erroredTaskIds = new Set<string>();
+        for (const row of group) pollingNow.add(row.task.id);
+
+        const acceptBatch = async (batch: ProviderEvent[]) => {
+          if (!batch.length) return;
+          const videoTasks = new Set(batch.flatMap((e) => (e.kind === "video" ? [e.taskId] : [])));
+          for (const extId of videoTasks) {
+            const rowId = rowOf.get(extId) ?? extId;
+            if (acceptingVideos.has(rowId)) continue;
+            acceptingVideos.add(rowId);
+            track(
+              acceptProviderEvents(deps, batch.filter((e) => e.taskId === extId), adapter, { keySetId })
+                .then(() => undefined)
+                .finally(() => acceptingVideos.delete(rowId)),
+            );
+          }
+          const nonVideo = batch.filter((e) => !videoTasks.has(e.taskId));
+          if (nonVideo.length) await acceptProviderEvents(deps, nonVideo, adapter, { keySetId });
+        };
+
+        try {
+          let raw: ProviderEvent[], hadBackoff = false;
+          try {
+            raw = await adapter.poll(group.map(({ task }) => task.externalId!), {
+              kinds: new Map(group.map(({ task, kind }) => [task.externalId!, kind])),
+              onBackoff: (ms) => { hadBackoff = true; setGroupBackoff(groupKey, ms); },
+              onEvent: async (event) => {
+                seenExtIds.add(event.taskId);
+                handledByCallback.add(eventKey(event));
+                const normalized = lostAsFailed(adapter, [event], group, nowMs());
+                await acceptBatch(normalized);
+              },
+              onTaskError: (extId, retryAfterMs) => {
+                const hit = groupByExtId.get(extId);
+                if (!hit) return;
+                erroredTaskIds.add(hit.task.id);
+                const dueAt = nowMs() + Math.max(0, retryAfterMs);
+                if (dueAt > (taskDue.get(hit.task.id) ?? 0)) taskDue.set(hit.task.id, dueAt);
+              },
+              readSyncEvent: (id) => readMcpSyncEvent(deps.config, id),
+              onActualProviderCredits: (extId, actual) => {
+                const hit = groupByExtId.get(extId);
+                if (hit) notePriceMismatch({ id: hit.task.generationId, userId: hit.userId, modelId: hit.modelId, provider: hit.provider, pricePerImage: hit.pricePerImage, count: hit.count }, hit.task, actual);
+              },
+            });
+          } catch (error) {
+            if (error instanceof ProviderPollError) {
+              if (error.abortBatch) {
+                setGroupBackoff(groupKey, error.retryAfterMs);
+              } else {
+                const dueAt = nowMs() + Math.max(0, error.retryAfterMs);
+                for (const row of group) {
+                  if (erroredTaskIds.has(row.task.id) || seenExtIds.has(row.task.externalId!)) continue;
+                  if (dueAt > (taskDue.get(row.task.id) ?? 0)) taskDue.set(row.task.id, dueAt);
+                }
+              }
+              return;
+            }
+            throw error;
+          }
+          for (const e of raw) seenExtIds.add(e.taskId);
+          const remainingRaw = raw.filter((e) => !handledByCallback.has(eventKey(e)));
+          const remaining = remainingRaw.length ? lostAsFailed(adapter, remainingRaw, group, nowMs()) : [];
+          const polledAt = nowMs();
+          for (const row of group) {
+            if (erroredTaskIds.has(row.task.id)) continue;
+            if (hadBackoff && !seenExtIds.has(row.task.externalId!)) continue;
+            const interval = pollInterval(row, polledAt);
+            if (interval !== null) {
+              const dueAt = polledAt + interval;
+              if (dueAt > (taskDue.get(row.task.id) ?? 0)) taskDue.set(row.task.id, dueAt);
+            }
+          }
+          await acceptBatch(remaining);
+        } finally {
+          for (const row of group) pollingNow.delete(row.task.id);
         }
-        await acceptProviderEvents(deps, events.filter((e) => !videoTasks.has(e.taskId)), adapter, { keySetId });
       }),
     );
     const failure = outcomes.find((r) => r.status === "rejected");
@@ -603,6 +891,7 @@ export function createGenerationJobs(deps: JobsDeps) {
     }
     for (const { task, kind } of tasks) {
       if (acceptingVideos.has(task.id)) { waits.push(poll.videoFastMs); continue; }
+      if (pollingNow.has(task.id)) { waits.push(kind === "video" ? poll.videoFastMs : backoff); continue; }
       const until = pollBackoffUntil.get(groupKeyOf(task.provider, task.keySetId));
       const groupWait = until !== undefined && until > at ? until - at : 0;
       if (task.externalId === null || !adapterOf(task.provider, task.keySetId)) {
@@ -701,6 +990,7 @@ export function createGenerationJobs(deps: JobsDeps) {
             soonest = Math.min(soonest, poll.videoFastMs);
             continue;
           }
+          if (pollingNow.has(task.id)) continue;
           const until = pollBackoffUntil.get(groupKeyOf(task.provider, task.keySetId));
           const groupWait = until !== undefined && until > at ? until - at : 0;
           if (task.externalId === null || !adapterOf(task.provider, task.keySetId)) {

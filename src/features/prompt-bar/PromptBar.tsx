@@ -202,12 +202,13 @@ export function PromptBar() {
   }
 
   const { cost } = controls;
+  const lowBalancePrefix = catalog.creditCurrency ? "Недостаточно средств" : "Не хватает кредитов";
   const blocker = runBlockerOf({
     settingsMessage: controls.settingsMessage,
     mentionIssue: promptIssueOf(state, catalog),
     referencesBlocked: controls.blocked,
     enough: cost !== null && balance >= cost,
-    creditsText: mobile ? `Не хватает кредитов: на счёте ${formatCredits(balance, catalog)}` : "Не хватает кредитов",
+    creditsText: mobile ? `${lowBalancePrefix}: на счёте ${formatCredits(balance, catalog)}` : lowBalancePrefix,
     promptMissing: controls.promptRequired && state.prompt.trim().length === 0,
     uploading: uploading ? controls.uploadsLabel : null,
   });

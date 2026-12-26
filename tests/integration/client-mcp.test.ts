@@ -3,9 +3,13 @@ import { eq, inArray } from "drizzle-orm";
 import sharp from "sharp";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { AppDeps } from "@server/deps";
+import { withTransaction } from "@server/db/client";
 import { newId } from "@server/db/ids";
-import { generations, mcpTokens, references, results, users } from "@server/db/schema";
+import { setPassword, upsertAdmin } from "@server/access/accounts";
+import { hashToken, issueToken } from "@server/client-mcp/tokens";
+import { generations, keySets, mcpTokens, references, results, sessions, users } from "@server/db/schema";
 import { createGenerationJobs } from "@server/generation/jobs";
+import { keySetsOf } from "@server/key-sets/registry";
 import { createFakeProvider } from "@server/providers/fake";
 import { createTestApp, testConfig } from "../helpers/app";
 import { loginAs } from "../helpers/session";
@@ -41,7 +45,7 @@ afterEach(async () => {
 type Session = Awaited<ReturnType<typeof loginAs>>;
 
 const loginMcpUser = (options: Parameters<typeof loginAs>[1] = {}) =>
-  loginAs(testDb.current.db, { passwordHash: "test-password-hash", ...options });
+  loginAs(testDb.current.db, { passwordHash: "test-password-hash", mcpEnabled: true, ...options });
 
 async function issueMcpToken(session: Session): Promise<{ token: string; prefix: string; mcpUrl: string; createdAt: string }> {
   const res = await app.request("/api/mcp-token", { method: "POST", headers: session.headers });
@@ -709,5 +713,479 @@ describe("Client MCP REST /api/mcp-token & /mcp endpoint", () => {
     const sheetUrl = new URL(listed.data.sheets[0]!.url);
     const sheetRes = await app.request(`${sheetUrl.pathname}${sheetUrl.search}`);
     expect(sheetRes.status).toBe(200);
+  });
+
+  it("Audit12 Task5: смена пароля (setPassword) и upsertAdmin отзывают MCP-токен пользователя", async () => {
+    const db = testDb.current.db;
+
+    // 1. Смена пароля через setPassword (с keepSession и без)
+    const user1 = await loginMcpUser({ balance: 100 });
+    const issued1 = await issueMcpToken(user1);
+    expect((await mcpRpc(issued1.token, { jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(200);
+
+    await setPassword(db, user1.user.id, "new-strong-password-1", "some-session");
+    expect((await mcpRpc(issued1.token, { jsonrpc: "2.0", id: 2, method: "ping" })).status).toBe(401);
+    expect(await db.select().from(mcpTokens).where(eq(mcpTokens.userId, user1.user.id))).toEqual([]);
+
+    // 2. Сброс пароля / повышение через upsertAdmin
+    const user2 = await loginMcpUser({ balance: 100 });
+    const issued2 = await issueMcpToken(user2);
+    expect((await mcpRpc(issued2.token, { jsonrpc: "2.0", id: 3, method: "ping" })).status).toBe(200);
+
+    const outcome = await upsertAdmin(db, user2.user.email, "admin-reset-password-2");
+    expect(outcome).toBe("promoted");
+    expect((await mcpRpc(issued2.token, { jsonrpc: "2.0", id: 4, method: "ping" })).status).toBe(401);
+    expect(await db.select().from(mcpTokens).where(eq(mcpTokens.userId, user2.user.id))).toEqual([]);
+  });
+
+  it("Audit12 Task8: подписанные ссылки из Client MCP ограничены accessUntil и отдаются с Cache-Control: private, no-store", async () => {
+    const db = testDb.current.db;
+    const accessUntil = new Date(clock.now().getTime() + 120_000);
+    const me = await loginMcpUser({ balance: 1000, accessUntil });
+    const { token } = await issueMcpToken(me);
+
+    const uploaded = await callTool<{ referenceId: string; url: string | null }>(token, "upload_reference", {
+      base64: (await solidPng("#338855")).toString("base64"),
+      filename: "limited.png",
+      mimeType: "image/png",
+    });
+    expect(uploaded.isError).toBe(false);
+    expect(uploaded.data.url).toBeTruthy();
+
+    const parsed = new URL(uploaded.data.url!);
+    const exp = Number(parsed.searchParams.get("exp"));
+    expect(exp).toBeLessThanOrEqual(Math.floor(accessUntil.getTime() / 1000));
+
+    // Пока доступ не истёк — файл отдаётся с Cache-Control: private, no-store
+    const okRes = await app.request(`${parsed.pathname}${parsed.search}`);
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get("cache-control")).toBe("private, no-store");
+
+    // После истечения accessUntil — подписанная ссылка уже не действует (404)
+    clock.advance(125_000);
+    const expiredRes = await app.request(`${parsed.pathname}${parsed.search}`);
+    expect(expiredRes.status).toBe(404);
+    expect(expiredRes.headers.get("cache-control")).toBe("no-store");
+
+    // Сбросим accessUntil обратно для чистоты часов (clock уже ушёл вперёд, но это безопасно)
+    await db.update(users).set({ accessUntil: null }).where(eq(users.id, me.user.id));
+  });
+
+  it("Audit12 Task9: повтор generate_image и generate_video с тем же clientId возвращает существующую работу даже после отключения набора (пустой каталог)", async () => {
+    const db = testDb.current.db;
+
+    // 1. generate_image: создаём работу с clientId
+    const imgUser = await loginMcpUser({ balance: 50_000 });
+    const { token: imgToken } = await issueMcpToken(imgUser);
+    const imgClientId = crypto.randomUUID();
+    const imgArgs = {
+      prompt: "маяк у моря",
+      modelId: "gpt-image-2.6-sunburst",
+      count: 1,
+      clientId: imgClientId,
+    };
+    const firstImg = await callTool<{ generationId: string; created: boolean; balance: number }>(imgToken, "generate_image", imgArgs);
+    expect(firstImg.isError).toBe(false);
+    expect(firstImg.data.created).toBe(true);
+
+    // Отвязываем набор ключей (каталог пустой, launchAccessFor упал бы с no_key_set!)
+    await db.update(users).set({ keySetId: null }).where(eq(users.id, imgUser.user.id));
+
+    // Повтор с тем же clientId и параметрами → возвращает существующую работу!
+    const retryImg = await callTool<{ generationId: string; created: boolean; balance: number }>(imgToken, "generate_image", imgArgs);
+    expect(retryImg.isError).toBe(false);
+    expect(retryImg.data.created).toBe(false);
+    expect(retryImg.data.generationId).toBe(firstImg.data.generationId);
+    expect(retryImg.data.balance).toBe(firstImg.data.balance);
+
+    // Повтор с тем же clientId, но другим промптом → конфликт (ошибка)
+    const conflictImg = await callTool(imgToken, "generate_image", { ...imgArgs, prompt: "другой промпт" });
+    expect(conflictImg.isError).toBe(true);
+
+    // 2. generate_video: создаём видеоработу с clientId
+    const vidUser = await loginMcpUser({ balance: 50_000 });
+    const { token: vidToken } = await issueMcpToken(vidUser);
+    const vidClientId = crypto.randomUUID();
+    const vidArgs = {
+      prompt: "волны океана",
+      modelId: "veo-3.1-fast",
+      count: 1,
+      clientId: vidClientId,
+    };
+    const firstVid = await callTool<{ generationId: string; created: boolean; balance: number }>(vidToken, "generate_video", vidArgs);
+    expect(firstVid.isError).toBe(false);
+    expect(firstVid.data.created).toBe(true);
+
+    // Отключаем набор ключей пользователя
+    if (vidUser.user.keySetId) {
+      await db.update(keySets).set({ enabled: false }).where(eq(keySets.id, vidUser.user.keySetId));
+    }
+    await db.update(users).set({ keySetId: null }).where(eq(users.id, vidUser.user.id));
+
+    // Повтор с тем же clientId и параметрами → возвращает существующую видеоработу!
+    const retryVid = await callTool<{ generationId: string; created: boolean; balance: number }>(vidToken, "generate_video", vidArgs);
+    expect(retryVid.isError).toBe(false);
+    expect(retryVid.data.created).toBe(false);
+    expect(retryVid.data.generationId).toBe(firstVid.data.generationId);
+    expect(retryVid.data.balance).toBe(firstVid.data.balance);
+
+    // Повтор с тем же clientId в generate_image (другой kind) → конфликт!
+    const crossKind = await callTool(vidToken, "generate_image", { prompt: "волны океана", modelId: "veo-3.1-fast", clientId: vidClientId });
+    expect(crossKind.isError).toBe(true);
+
+    // Восстанавливаем общий тестовый набор, чтобы следующие тесты в файле могли запускать генерации
+    if (vidUser.user.keySetId) {
+      await db.update(keySets).set({ enabled: true }).where(eq(keySets.id, vidUser.user.keySetId));
+      keySetsOf(deps).invalidate(vidUser.user.keySetId);
+    }
+  });
+
+  it("Audit13 Task2: повтор generate_video с firstFrameId + другим aspect и повтор с опущенными transparent/sound не дают ложный 409", async () => {
+    const me = await loginMcpUser({ balance: 100_000 });
+    const { token } = await issueMcpToken(me);
+
+    // 1. Загружаем вертикальную картинку (9:16: 360x640) и запускаем видео с явным aspect: "16:9"
+    const verticalPng = await solidPng("#3366aa", 360, 640);
+    const frameUp = await callTool<{ referenceId: string }>(token, "upload_reference", {
+      base64: verticalPng.toString("base64"),
+      filename: "vertical.png",
+      mimeType: "image/png",
+    });
+    expect(frameUp.isError).toBe(false);
+
+    const frameClientId = newId();
+    const firstFrameLaunch = await callTool<{ generationId: string; created: boolean; balance: number }>(token, "generate_video", {
+      prompt: "камера поднимается вверх",
+      modelId: "veo-3.1-lite",
+      firstFrameId: frameUp.data.referenceId,
+      aspect: "16:9",
+      clientId: frameClientId,
+    });
+    expect(firstFrameLaunch.isError).toBe(false);
+    expect(firstFrameLaunch.data.created).toBe(true);
+
+    // В generations.params сохранились пропорции кадра ("9:16"), а запрошено было "16:9"
+    const [savedFrameGen] = await testDb.current.db
+      .select({ params: generations.params })
+      .from(generations)
+      .where(eq(generations.id, firstFrameLaunch.data.generationId));
+    expect(savedFrameGen!.params.aspect).toBe("9:16");
+
+    // Точный повтор с тем же clientId, firstFrameId и aspect: "16:9" → НЕ даёт 409!
+    const retryFrameLaunch = await callTool<{ generationId: string; created: boolean; balance: number }>(token, "generate_video", {
+      prompt: "камера поднимается вверх",
+      modelId: "veo-3.1-lite",
+      firstFrameId: frameUp.data.referenceId,
+      aspect: "16:9",
+      clientId: frameClientId,
+    });
+    expect(retryFrameLaunch.isError).toBe(false);
+    expect(retryFrameLaunch.data.created).toBe(false);
+    expect(retryFrameLaunch.data.generationId).toBe(firstFrameLaunch.data.generationId);
+    expect(retryFrameLaunch.data.balance).toBe(firstFrameLaunch.data.balance);
+
+    // Повтор с тем же clientId, но другим aspect ("9:16" вместо исходного "16:9") → конфликт!
+    const wrongAspectRetry = await callTool(token, "generate_video", {
+      prompt: "камера поднимается вверх",
+      modelId: "veo-3.1-lite",
+      firstFrameId: frameUp.data.referenceId,
+      aspect: "9:16",
+      clientId: frameClientId,
+    });
+    expect(wrongAspectRetry.isError).toBe(true);
+
+    // 2. generate_image с transparent: true → повтор с тем же clientId БЕЗ transparent возвращает ту же работу
+    const imgClientId = newId();
+    const imgLaunch = await callTool<{ generationId: string; created: boolean; balance: number }>(token, "generate_image", {
+      prompt: "стикер со звездой",
+      modelId: "nano-banana-3",
+      transparent: true,
+      clientId: imgClientId,
+    });
+    expect(imgLaunch.isError).toBe(false);
+    expect(imgLaunch.data.created).toBe(true);
+
+    const imgRetryOmitted = await callTool<{ generationId: string; created: boolean; balance: number }>(token, "generate_image", {
+      prompt: "стикер со звездой",
+      modelId: "nano-banana-3",
+      clientId: imgClientId,
+    });
+    expect(imgRetryOmitted.isError).toBe(false);
+    expect(imgRetryOmitted.data.created).toBe(false);
+    expect(imgRetryOmitted.data.generationId).toBe(imgLaunch.data.generationId);
+
+    // Явное противоречие transparent: false всё ещё даёт конфликт
+    const imgRetryFalse = await callTool(token, "generate_image", {
+      prompt: "стикер со звездой",
+      modelId: "nano-banana-3",
+      transparent: false,
+      clientId: imgClientId,
+    });
+    expect(imgRetryFalse.isError).toBe(true);
+
+    // 3. generate_video с sound: true (и sound: false) → повтор с тем же clientId БЕЗ sound возвращает ту же работу
+    for (const soundVal of [true, false]) {
+      const soundClientId = newId();
+      const vidLaunch = await callTool<{ generationId: string; created: boolean; balance: number }>(token, "generate_video", {
+        prompt: `прибой со звуком ${soundVal}`,
+        modelId: "veo-3.1-lite",
+        sound: soundVal,
+        clientId: soundClientId,
+      });
+      expect(vidLaunch.isError).toBe(false);
+      expect(vidLaunch.data.created).toBe(true);
+
+      const vidRetryOmitted = await callTool<{ generationId: string; created: boolean; balance: number }>(token, "generate_video", {
+        prompt: `прибой со звуком ${soundVal}`,
+        modelId: "veo-3.1-lite",
+        clientId: soundClientId,
+      });
+      expect(vidRetryOmitted.isError).toBe(false);
+      expect(vidRetryOmitted.data.created).toBe(false);
+      expect(vidRetryOmitted.data.generationId).toBe(vidLaunch.data.generationId);
+
+      // Противоположное явное значение sound → конфликт
+      const vidRetryOpposite = await callTool(token, "generate_video", {
+        prompt: `прибой со звуком ${soundVal}`,
+        modelId: "veo-3.1-lite",
+        sound: !soundVal,
+        clientId: soundClientId,
+      });
+      expect(vidRetryOpposite.isError).toBe(true);
+    }
+  });
+
+  it("Audit13 Task3: generate_video не отбрасывает молча неподдерживаемые референсы и возвращает 422 без списания", async () => {
+    const me = await loginMcpUser({ balance: 50_000 });
+    const { token } = await issueMcpToken(me);
+
+    const refImg = await callTool<{ referenceId: string }>(token, "upload_reference", {
+      base64: (await solidPng("#558833", 512, 512)).toString("base64"),
+      filename: "ref.png",
+      mimeType: "image/png",
+    });
+    expect(refImg.isError).toBe(false);
+
+    // У kling-4.5-preview лимит обычных референсов = 0
+    const res = await callTool(token, "generate_video", {
+      prompt: "кот бежит по траве",
+      modelId: "kling-4.5-preview",
+      referenceIds: [refImg.data.referenceId],
+    });
+    expect(res.isError).toBe(true);
+    expect(res.text).toContain(refImg.data.referenceId);
+    expect(res.text).toMatch(/не поддерживает/i);
+
+    // Кредиты не списаны и генерация в БД не создана
+    const bal = await callTool<{ balance: number }>(token, "get_balance");
+    expect(bal.data.balance).toBe(50_000);
+    const createdGens = await testDb.current.db.select().from(generations).where(eq(generations.userId, me.user.id));
+    expect(createdGens).toHaveLength(0);
+  });
+
+  it("Audit13 Task4: гонка issueToken vs setPassword — убитая сессия или неактивный доступ не создают MCP-токен (401)", async () => {
+    const db = testDb.current.db;
+    const me = await loginMcpUser({ balance: 100 });
+    const [sessRow] = await db.select({ id: sessions.id }).from(sessions).where(eq(sessions.userId, me.user.id));
+    expect(sessRow).toBeDefined();
+
+    // 1. Сессия удалена сменой пароля после requireUser, но до выполнения issueToken
+    await setPassword(db, me.user.id, "changed-by-admin-1");
+    await expect(
+      issueToken(deps, me.user.id, "https://studio.inko.test/api/mcp-token", undefined, { sessionId: sessRow!.id }),
+    ).rejects.toMatchObject({ status: 401 });
+    expect(await db.select().from(mcpTokens).where(eq(mcpTokens.userId, me.user.id))).toEqual([]);
+
+    // 2. Пользователь заблокирован после requireUser, хотя сессия ещё в таблице
+    const me2 = await loginMcpUser({ balance: 100 });
+    const [sessRow2] = await db.select({ id: sessions.id }).from(sessions).where(eq(sessions.userId, me2.user.id));
+    await db.update(users).set({ access: "blocked" }).where(eq(users.id, me2.user.id));
+    await expect(
+      issueToken(deps, me2.user.id, "https://studio.inko.test/api/mcp-token", undefined, { sessionId: sessRow2!.id }),
+    ).rejects.toMatchObject({ status: 401 });
+    expect(await db.select().from(mcpTokens).where(eq(mcpTokens.userId, me2.user.id))).toEqual([]);
+
+    // 3. Истёкший accessUntil после requireUser
+    const me3 = await loginMcpUser({ balance: 100 });
+    const [sessRow3] = await db.select({ id: sessions.id }).from(sessions).where(eq(sessions.userId, me3.user.id));
+    await db
+      .update(users)
+      .set({ accessUntil: new Date(clock.now().getTime() - 1000) })
+      .where(eq(users.id, me3.user.id));
+    await expect(
+      issueToken(deps, me3.user.id, "https://studio.inko.test/api/mcp-token", undefined, { sessionId: sessRow3!.id }),
+    ).rejects.toMatchObject({ status: 401 });
+    expect(await db.select().from(mcpTokens).where(eq(mcpTokens.userId, me3.user.id))).toEqual([]);
+  });
+
+  it("Audit14B: гонка ротации и отзыва MCP-токена — revokeToken ждёт users FOR UPDATE и не оставляет новый токен рабочим после 204", async () => {
+    const db = testDb.current.db;
+    const me = await loginMcpUser({ balance: 100 });
+    const first = await issueMcpToken(me);
+    expect((await mcpRpc(first.token, { jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(200);
+
+    // Моделируем активную транзакцию issueToken, которая уже взяла SELECT ... FROM users FOR UPDATE,
+    // но ещё не успела записать новый токен в mcp_tokens.
+    const rotatedRawToken = `inko_${"rOtAtEdToKeN1234567890abcdefghijklmnopqrstuv"}`;
+    let lockAcquired!: () => void;
+    let releaseRotate!: () => void;
+    const lockAcquiredPromise = new Promise<void>((r) => { lockAcquired = r; });
+    const rotateGate = new Promise<void>((r) => { releaseRotate = r; });
+
+    const rotateTx = withTransaction(db, async (tx) => {
+      await tx.select({ id: users.id }).from(users).where(eq(users.id, me.user.id)).for("update");
+      lockAcquired();
+      await rotateGate;
+      const now = clock.now();
+      const newTokenId = newId();
+      await tx
+        .insert(mcpTokens)
+        .values({
+          id: newTokenId,
+          userId: me.user.id,
+          tokenHash: hashToken(rotatedRawToken),
+          prefix: rotatedRawToken.slice(0, 13),
+          createdAt: now,
+          lastUsedAt: null,
+        })
+        .onConflictDoUpdate({
+          target: mcpTokens.userId,
+          set: {
+            id: newTokenId,
+            tokenHash: hashToken(rotatedRawToken),
+            prefix: rotatedRawToken.slice(0, 13),
+            createdAt: now,
+            lastUsedAt: null,
+          },
+        });
+    });
+
+    await lockAcquiredPromise;
+
+    // Параллельно клиент вызывает DELETE /api/mcp-token: он должен дождаться завершения ротации, а не вернуть 204 раньше времени.
+    let deleteFinished = false;
+    const deletePromise = Promise.resolve(
+      app.request("/api/mcp-token", { method: "DELETE", headers: me.headers }),
+    ).finally(() => {
+      deleteFinished = true;
+    });
+
+    try {
+      await new Promise((r) => setTimeout(r, 60));
+      expect(deleteFinished).toBe(false);
+    } finally {
+      releaseRotate();
+      await rotateTx;
+    }
+    const delRes = await deletePromise;
+    expect(delRes.status).toBe(204);
+
+    // После успешного 204 DELETE новый токен тоже отозван и не работает.
+    expect(await db.select().from(mcpTokens).where(eq(mcpTokens.userId, me.user.id))).toEqual([]);
+    expect((await mcpRpc(rotatedRawToken, { jsonrpc: "2.0", id: 2, method: "ping" })).status).toBe(401);
+  });
+
+  it("персональный доступ к MCP: клиент с mcpEnabled=false получает 403 на /api/mcp-token и 401 на /mcp", async () => {
+    const db = testDb.current.db;
+    const client = await loginAs(db, { passwordHash: "test-password-hash" });
+
+    // GET / POST / DELETE /api/mcp-token → 403 forbidden
+    for (const method of ["GET", "POST", "DELETE"] as const) {
+      const res = await app.request("/api/mcp-token", { method, headers: client.headers });
+      expect(res.status, `${method} /api/mcp-token`).toBe(403);
+      expect(await res.json()).toMatchObject({ error: "forbidden" });
+    }
+
+    // Прямой вызов issueToken тоже кидает 403
+    await expect(
+      issueToken(deps, client.user.id, "https://studio.inko.test/api/mcp-token"),
+    ).rejects.toMatchObject({ status: 403, code: "forbidden" });
+
+    // Даже если строка токена уже лежит в БД, /mcp отвечает 401
+    const rawToken = `inko_${"dIsAbLeDuSeRtOkEn1234567890abcdefghijklmnopq"}`;
+    await db.insert(mcpTokens).values({
+      id: newId(),
+      userId: client.user.id,
+      tokenHash: hashToken(rawToken),
+      prefix: rawToken.slice(0, 13),
+      createdAt: clock.now(),
+      lastUsedAt: null,
+    });
+    expect((await mcpRpc(rawToken, { jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(401);
+  });
+
+  it("персональный доступ к MCP: админ с mcpEnabled=false пользуется /api/mcp-token и /mcp без ограничений", async () => {
+    const db = testDb.current.db;
+    const admin = await loginAs(db, { role: "admin", passwordHash: "test-password-hash", mcpEnabled: false });
+
+    const statusRes = await app.request("/api/mcp-token", { headers: admin.headers });
+    expect(statusRes.status).toBe(200);
+    expect(await statusRes.json()).toMatchObject({ hasToken: false });
+
+    const { token } = await issueMcpToken(admin);
+    const pingRes = await mcpRpc(token, { jsonrpc: "2.0", id: 1, method: "ping" });
+    expect(pingRes.status).toBe(200);
+
+    const delRes = await app.request("/api/mcp-token", { method: "DELETE", headers: admin.headers });
+    expect(delRes.status).toBe(204);
+  });
+
+  it("админский POST /api/admin/users поддерживает mcpEnabled (по умолчанию false)", async () => {
+    const db = testDb.current.db;
+    const admin = await loginAs(db, { role: "admin", passwordHash: "test-password-hash" });
+
+    const defaultRes = await app.request("/api/admin/users", {
+      method: "POST",
+      headers: { ...admin.headers, "content-type": "application/json" },
+      body: JSON.stringify({ email: `mcp-default-${newId()}@test.local`, password: "длинный-пароль-1" }),
+    });
+    expect(defaultRes.status).toBe(201);
+    const defaultUser = (await defaultRes.json()).user;
+    expect(defaultUser.mcpEnabled).toBe(false);
+
+    const enabledRes = await app.request("/api/admin/users", {
+      method: "POST",
+      headers: { ...admin.headers, "content-type": "application/json" },
+      body: JSON.stringify({ email: `mcp-enabled-${newId()}@test.local`, password: "длинный-пароль-2", mcpEnabled: true }),
+    });
+    expect(enabledRes.status).toBe(201);
+    const enabledUser = (await enabledRes.json()).user;
+    expect(enabledUser.mcpEnabled).toBe(true);
+  });
+
+  it("админский PATCH /api/admin/users/:id включает MCP и при выключении атомарно отзывает токен", async () => {
+    const db = testDb.current.db;
+    const admin = await loginAs(db, { role: "admin", passwordHash: "test-password-hash" });
+    const client = await loginAs(db, { passwordHash: "test-password-hash", mcpEnabled: false });
+
+    // Изначально доступа нет
+    expect((await app.request("/api/mcp-token", { method: "POST", headers: client.headers })).status).toBe(403);
+
+    // Админ включает MCP
+    const enableRes = await app.request(`/api/admin/users/${client.user.id}`, {
+      method: "PATCH",
+      headers: { ...admin.headers, "content-type": "application/json" },
+      body: JSON.stringify({ mcpEnabled: true }),
+    });
+    expect(enableRes.status).toBe(200);
+    expect((await enableRes.json()).user.mcpEnabled).toBe(true);
+
+    // Клиент выпускает ключ и успешно ходит на /mcp
+    const { token } = await issueMcpToken(client);
+    expect((await mcpRpc(token, { jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(200);
+    expect(await db.select().from(mcpTokens).where(eq(mcpTokens.userId, client.user.id))).toHaveLength(1);
+
+    // Админ выключает MCP → токен сразу удаляется из mcp_tokens, /mcp → 401, /api/mcp-token → 403
+    const disableRes = await app.request(`/api/admin/users/${client.user.id}`, {
+      method: "PATCH",
+      headers: { ...admin.headers, "content-type": "application/json" },
+      body: JSON.stringify({ mcpEnabled: false }),
+    });
+    expect(disableRes.status).toBe(200);
+    expect((await disableRes.json()).user.mcpEnabled).toBe(false);
+
+    expect(await db.select().from(mcpTokens).where(eq(mcpTokens.userId, client.user.id))).toEqual([]);
+    expect((await mcpRpc(token, { jsonrpc: "2.0", id: 2, method: "ping" })).status).toBe(401);
+    expect((await app.request("/api/mcp-token", { method: "POST", headers: client.headers })).status).toBe(403);
   });
 });

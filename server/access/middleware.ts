@@ -8,7 +8,13 @@ import { accessEnded, accessState } from "./accounts.ts";
 import { findSession, renewalDue, renewSession, sessionToken, writeSessionCookie, type Session, type UserRow } from "./sessions.ts";
 import { lastSeenIsStale, touchLastSeen } from "./users.ts";
 
-export const toSessionUser = (row: UserRow): SessionUser => ({ id: row.id, email: row.email, name: row.name, role: row.role });
+export const toSessionUser = (row: UserRow): SessionUser => ({
+  id: row.id,
+  email: row.email,
+  name: row.name,
+  role: row.role,
+  mcpEnabled: row.role === "admin" || row.mcpEnabled,
+});
 
 export async function readSession(c: Context, deps: AppDeps): Promise<Session | null> {
   const token = sessionToken(c);

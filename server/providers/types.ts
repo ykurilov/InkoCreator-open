@@ -52,6 +52,8 @@ export type GenerationTask = ImageTask | VideoTask;
 export type SubmitOptions = {
   beforeSubmit?: () => Promise<boolean>;
   touch?: () => Promise<void>;
+  onExternalId?: (externalId: string) => Promise<void>;
+  onActualProviderCredits?: (actualProviderCredits: number) => void;
 };
 
 export type SubmitOutcome =
@@ -70,8 +72,11 @@ export type ProviderEvent =
 export type PollOptions = {
   verifyUnknown?: boolean;
   onBackoff?: (retryAfterMs: number) => void;
+  onEvent?: (event: ProviderEvent) => Promise<void> | void;
+  onTaskError?: (taskId: string, retryAfterMs: number) => void;
   kinds?: ReadonlyMap<string, "image" | "video">;
   readSyncEvent?: (taskId: string) => Promise<ProviderEvent | null>;
+  onActualProviderCredits?: (taskId: string, actualProviderCredits: number) => void;
 };
 
 export class MediaUploadError extends Error {

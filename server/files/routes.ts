@@ -4,6 +4,7 @@ import { isSafeKey, verifyFileSignature } from "./storage.ts";
 import { streamFile } from "./stream.ts";
 
 const FILE_CACHE = { "Cache-Control": "private, max-age=31536000, immutable" };
+const SIGNED_FILE_CACHE = { "Cache-Control": "private, no-store" };
 
 export const routes: ModuleRoutes = (app, deps) => {
   app.get("/files/*", async (c) => {
@@ -19,6 +20,6 @@ export const routes: ModuleRoutes = (app, deps) => {
       const viewer = await fileViewer(c, deps);
       if (!viewer || !mayViewFile(viewer, key)) return denied();
     }
-    return streamFile(deps.config, key, c.req.header("Range"), FILE_CACHE);
+    return streamFile(deps.config, key, c.req.header("Range"), isSigned ? SIGNED_FILE_CACHE : FILE_CACHE);
   });
 };

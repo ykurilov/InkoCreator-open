@@ -42,6 +42,13 @@ export class SheetPhotoError extends Error {
   constructor(readonly index: number) { super(`Фото ${index + 1} не читается как картинка`); }
 }
 
+export class FaceDetectorUnavailableError extends Error {
+  constructor(cause?: unknown) {
+    super("Сервис обработки временно недоступен, попробуйте позже", { cause });
+    this.name = "FaceDetectorUnavailableError";
+  }
+}
+
 export type SheetFraming = { faces?: (FaceFraming | undefined)[]; body?: BodyFraming };
 type Upright = { data: Buffer; width: number; height: number };
 
@@ -62,7 +69,7 @@ async function faceOf(photo: Upright) {
     return await mainFace(photo);
   } catch (error) {
     console.warn("Поиск лица для карты персонажа не сработал", error);
-    return null;
+    throw new FaceDetectorUnavailableError(error);
   }
 }
 

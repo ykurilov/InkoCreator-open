@@ -23,7 +23,7 @@ const envSchema = z.object({
   DATABASE_URL: pre(z.string({ error: "обязательна" })),
   TEST_LOGIN: z.enum(["0", "1"]).default("0"),
   TRUST_PROXY: z.enum(["0", "1"]).default("0"),
-  IMAGE_PROVIDER: z.enum(["elevenlabs", "runware", "fake"]).default("elevenlabs"),
+  IMAGE_PROVIDER: z.enum(["elevenlabs", "fake"]).default("elevenlabs"),
   ANTIDEBOT_BASE_URL: optionalUrl,
   ANTIDEBOT_API_TOKEN: optionalText,
   ANTIDEBOT_VNC_URL: optionalUrl,
@@ -80,7 +80,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     throw new ConfigError(`Неверные настройки окружения: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
   }
   const e = parsed.data, problems: string[] = [];
-  const imageProvider = e.IMAGE_PROVIDER === "fake" ? "fake" : "elevenlabs";
+  const imageProvider = e.IMAGE_PROVIDER;
   if (e.GENERATION_TIMEOUT_MS >= e.SHUTDOWN_DRAIN_MS) problems.push("GENERATION_TIMEOUT_MS: должен быть меньше SHUTDOWN_DRAIN_MS");
   if (e.TEST_LOGIN === "1" && e.NODE_ENV !== "test") problems.push("TEST_LOGIN=1 разрешён только при NODE_ENV=test");
   if (e.NODE_ENV === "production" && imageProvider === "fake") problems.push("IMAGE_PROVIDER=fake запрещён при NODE_ENV=production");

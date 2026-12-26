@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "wouter";
 import {
   Banner, Button, Chip, Dialog, EmptyState, SearchField, Skeleton,
@@ -40,9 +40,9 @@ export function KeySetBoundUsersTable({ keySet }: { keySet: AdminKeySet }) {
   const [splitNotice, setSplitNotice] = useState<string | null>(null);
 
   const boundUsers = keySet.boundUsers;
-  const maxUsers = keySet.elevenlabsMcpMaxUsers ?? 2;
+  const maxUsers = keySet.elevenlabsMcpMaxUsers;
   const canSplit = !keySet.archived && boundUsers.length === 2;
-  const canBindMore = !keySet.archived && boundUsers.length < maxUsers;
+  const canBindMore = !keySet.archived && (maxUsers === null || boundUsers.length < maxUsers);
   const nowMs = Date.now();
   const sum = (fn: (u: KeySetBoundUser) => number) => boundUsers.reduce((acc, u) => acc + fn(u), 0);
 
@@ -72,11 +72,17 @@ export function KeySetBoundUsersTable({ keySet }: { keySet: AdminKeySet }) {
     <section className="flex flex-col gap-2.5 rounded border border-[var(--yk-border)] p-3" data-testid="mcp-bound-users">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="flex flex-col gap-0.5">
-          <h3 className="m-0 text-sm font-semibold">Клиенты и места · занято {boundUsers.length} из {maxUsers}</h3>
+          <h3 className="m-0 text-sm font-semibold">
+            {maxUsers === null
+              ? `Клиенты и места · занято ${boundUsers.length} (без лимита)`
+              : `Клиенты и места · занято ${boundUsers.length} из ${maxUsers}`}
+          </h3>
           <p className="m-0 text-xs text-[var(--yk-muted)]">
-            {maxUsers === 2
-              ? "Для пары клиентов запросы автоматически идут по очереди через один прокси."
-              : "Сейчас открыто 1 место. Если разрешить второго клиента, запросы пары пойдут по очереди."}
+            {maxUsers === null
+              ? "Лимит мест для этого набора не ограничен. Запросы клиентов идут по очереди через один прокси."
+              : maxUsers === 2
+                ? "Для пары клиентов запросы автоматически идут по очереди через один прокси."
+                : "Сейчас открыто 1 место. Если разрешить второго клиента, запросы пары пойдут по очереди."}
           </p>
         </div>
 
@@ -97,7 +103,7 @@ export function KeySetBoundUsersTable({ keySet }: { keySet: AdminKeySet }) {
               >
                 Разрешить второго клиента
               </Button>
-            ) : (
+            ) : maxUsers === 2 ? (
               <Button
                 variant="outline"
                 size="sm"
@@ -109,7 +115,7 @@ export function KeySetBoundUsersTable({ keySet }: { keySet: AdminKeySet }) {
               >
                 Лимит: 1 место
               </Button>
-            )}
+            ) : null}
             <Button
               variant="outline"
               size="sm"
@@ -131,7 +137,7 @@ export function KeySetBoundUsersTable({ keySet }: { keySet: AdminKeySet }) {
 
       {!keySet.archived && !canSplit && (
         <p className="m-0 text-xs text-[var(--yk-muted)]">
-          {maxUsers < 2
+          {maxUsers !== null && maxUsers < 2
             ? "Чтобы начислить кредиты поровну на двоих, нажмите «Разрешить второго клиента» и привяжите второго клиента."
             : "Кнопка «Начислить поровну» включится, когда к набору будут привязаны ровно 2 клиента."}
         </p>
@@ -140,7 +146,9 @@ export function KeySetBoundUsersTable({ keySet }: { keySet: AdminKeySet }) {
 
       {boundUsers.length === 0 ? (
         <p className="m-0 text-sm text-[var(--yk-muted)]">
-          К этому набору пока никто не привязан. Нажмите «+ Привязать клиента» выше, чтобы занять до {maxUsers} {maxUsers === 1 ? "места" : "мест"}.
+          {maxUsers === null
+            ? "К этому набору пока никто не привязан. Нажмите «+ Привязать клиента» выше."
+            : `К этому набору пока никто не привязан. Нажмите «+ Привязать клиента» выше, чтобы занять до ${maxUsers} ${maxUsers === 1 ? "места" : "мест"}.`}
         </p>
       ) : (
         <div className="overflow-x-auto">
@@ -229,15 +237,32 @@ export function KeySetBoundUsersTable({ keySet }: { keySet: AdminKeySet }) {
   );
 }
 
+const SEARCH_DELAY_MS = 250;
+
+function useDebounced(value: string, delayMs: number): string {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(value), delayMs);
+    return () => clearTimeout(timer);
+  }, [value, delayMs]);
+  return debounced;
+}
+
 function BindClientDialog({ keySet, onClose }: { keySet: AdminKeySet; onClose(): void }) {
   const queryClient = useQueryClient();
   const refresh = useAdminRefresh();
   const [search, setSearch] = useState("");
-  const trimmed = search.trim();
+  const trimmed = useDebounced(search.trim(), SEARCH_DELAY_MS);
 
+  const unboundFilter = { keySetId: "none" as const, query: trimmed || undefined };
+  const allFilter = { query: trimmed || undefined };
+  const unboundQuery = useQuery({
+    queryKey: adminKeys.users(unboundFilter),
+    queryFn: () => listUsers(unboundFilter),
+  });
   const usersQuery = useQuery({
-    queryKey: adminKeys.users({ query: trimmed || undefined }),
-    queryFn: () => listUsers({ query: trimmed || undefined }),
+    queryKey: adminKeys.users(allFilter),
+    queryFn: () => listUsers(allFilter),
   });
   const keySetsQuery = useKeySets();
   const keySetNames = new Map((keySetsQuery.data ?? []).map((set) => [set.id, set.name]));
@@ -256,9 +281,26 @@ function BindClientDialog({ keySet, onClose }: { keySet: AdminKeySet; onClose():
     },
   });
 
-  const candidates = (usersQuery.data?.users ?? []).filter((u) => u.keySetId !== keySet.id);
-  const unbound = candidates.filter((u) => u.keySetId === null);
-  const onOtherSets = candidates.filter((u) => u.keySetId !== null);
+  const unbound = (unboundQuery.data?.users ?? []).filter((u) => u.keySetId === null);
+  const onOtherSets = (usersQuery.data?.users ?? []).filter((u) => u.keySetId !== null && u.keySetId !== keySet.id);
+  const unboundTotal = unboundQuery.data?.total ?? 0;
+  const unboundLoaded = unboundQuery.data?.users.length ?? 0;
+  const allTotal = usersQuery.data?.total ?? 0;
+  const allLoaded = usersQuery.data?.users.length ?? 0;
+  const unboundTruncated = unboundTotal > unboundLoaded;
+  const allTruncated = allTotal > allLoaded;
+  const showSeparateAllTruncated =
+    allTruncated && !(unboundTruncated && allTotal === unboundTotal && allLoaded === unboundLoaded);
+  const truncationHint = (shown: number, total: number) =>
+    `Показаны первые ${formatCredits(shown)} из ${formatCredits(total)} — введите почту или имя для поиска остальных`;
+
+  const isPending = unboundQuery.isPending || usersQuery.isPending;
+  const loadError = unboundQuery.error ?? usersQuery.error;
+  const isFetching = unboundQuery.isFetching || usersQuery.isFetching;
+  const retryLoad = () => {
+    if (unboundQuery.error) void unboundQuery.refetch();
+    if (usersQuery.error) void usersQuery.refetch();
+  };
 
   return (
     <Dialog
@@ -281,19 +323,37 @@ function BindClientDialog({ keySet, onClose }: { keySet: AdminKeySet; onClose():
 
         <ErrorBanner error={bindMutation.error} />
 
-        {usersQuery.isPending ? (
+        {isPending ? (
           <Skeleton label="Загружаем клиентов" />
-        ) : usersQuery.error ? (
+        ) : loadError ? (
           <QueryLoadError
             title="Клиенты не загрузились"
-            message={usersQuery.error.message}
-            loading={usersQuery.isFetching}
-            onRetry={() => void usersQuery.refetch()}
+            message={loadError.message}
+            loading={isFetching}
+            onRetry={retryLoad}
           />
-        ) : candidates.length === 0 ? (
+        ) : unbound.length === 0 && onOtherSets.length === 0 ? (
           <EmptyState
-            title={trimmed ? "Никого не нашли" : "Свободных клиентов нет"}
-            description={trimmed ? "Попробуйте другой запрос по почте или имени" : "Все подходящие клиенты уже привязаны к этому набору"}
+            title={
+              trimmed
+                ? allTruncated
+                  ? "На первой странице все совпадения уже в этом наборе — уточните почту или имя"
+                  : "Никого не нашли"
+                : unboundTotal === 0
+                  ? "Свободных клиентов нет"
+                  : "Клиенты не поместились на страницу"
+            }
+            description={
+              trimmed
+                ? allTruncated
+                  ? truncationHint(allLoaded, allTotal)
+                  : "Попробуйте другой запрос по почте или имени"
+                : unboundTotal > 0
+                  ? truncationHint(unboundLoaded, unboundTotal)
+                  : allTruncated
+                    ? truncationHint(allLoaded, allTotal)
+                    : "Все подходящие клиенты уже привязаны к этому набору"
+            }
           />
         ) : (
           <div className="flex max-h-[52vh] flex-col gap-3 overflow-y-auto pr-0.5">
@@ -309,6 +369,11 @@ function BindClientDialog({ keySet, onClose }: { keySet: AdminKeySet; onClose():
                     onSelect={() => bindMutation.mutate(user)}
                   />
                 ))}
+                {unboundTruncated && (
+                  <p className="m-0 text-xs text-[var(--yk-muted)]" data-testid="mcp-bind-unbound-truncated">
+                    {truncationHint(unboundLoaded, unboundTotal)}
+                  </p>
+                )}
               </div>
             )}
 
@@ -326,6 +391,12 @@ function BindClientDialog({ keySet, onClose }: { keySet: AdminKeySet; onClose():
                   />
                 ))}
               </div>
+            )}
+
+            {showSeparateAllTruncated && (
+              <p className="m-0 text-xs text-[var(--yk-muted)]" data-testid="mcp-bind-all-truncated">
+                {truncationHint(allLoaded, allTotal)}
+              </p>
             )}
           </div>
         )}

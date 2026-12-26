@@ -51,7 +51,7 @@ function stubBrowser(saved = new Map<string, string>()) {
 
 function makeBootstrap(catalog: Bootstrap["catalog"]): Bootstrap {
   return {
-    user: { id: "00000000-0000-4000-8000-000000000001", email: "user@example.com", name: "Тест", role: "user" },
+    user: { id: "00000000-0000-4000-8000-000000000001", email: "user@example.com", name: "Тест", role: "user", mcpEnabled: false },
     balance: 1000,
     expiring: { amount: 0, expiresAt: null },
     catalog,

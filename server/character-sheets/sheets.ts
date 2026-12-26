@@ -126,7 +126,7 @@ export async function buildCharacterSheet(
   await withTransaction(deps.db, async (tx) => {
     const generationId = newId();
     await tx.insert(generations).values({
-      id: generationId, providerTaskId: crypto.randomUUID(), userId,
+      id: generationId, providerTaskId: crypto.randomUUID(), provider: "local", userId,
       clientId: options.origin?.clientId ?? crypto.randomUUID(),
       requestHash: options.origin?.requestHash ?? null,
       prompt: CHARACTER_SHEET_LABEL, modelId: CHARACTER_SHEET_MODEL_ID, kind: "image",

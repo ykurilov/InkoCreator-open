@@ -28,7 +28,7 @@ use crate::mcp_oauth::{
     start_mcp_oauth_connect, McpApiError, McpConnectRequest, McpConnectResponse,
     McpDisconnectResponse, McpStatusResponse, McpTokenRotateResponse,
 };
-use crate::models::{PlatformOs, ProfileCreateInput, ProfileUpdateInput, ProxyCheckResult, ProxyStatus};
+use crate::models::{PlatformOs, ProfileCreateInput, ProxyCheckResult};
 use crate::profile_id::{generate_profile_id, validate_profile_id};
 use crate::proxy::{check_proxy, ProxyCheckOptions};
 use crate::runtime::{discover_runtimes, PATCHED_CHROMIUM_VERSION};
@@ -288,21 +288,9 @@ pub async fn check_profile_proxy(
     )
     .await;
 
-    let _ = state.store.save_proxy_check(&id, &result);
-
-    // Apply or clear proxy quarantine based on verdict.
-    let update = if result.status == ProxyStatus::Failed {
-        ProfileUpdateInput {
-            proxy_error: Some(result.diagnostic_message.clone()),
-            ..ProfileUpdateInput::default()
-        }
-    } else {
-        ProfileUpdateInput {
-            clear_proxy_error: true,
-            ..ProfileUpdateInput::default()
-        }
-    };
-    let _ = state.store.update_profile(&id, update);
+    // Atomically persist check result & apply fatal-only quarantine ONLY if profile's proxy
+    // has not changed while check_proxy was running.
+    let _ = state.store.save_proxy_check_if_matching(&id, &proxy, &result);
 
     Ok(Json(result))
 }

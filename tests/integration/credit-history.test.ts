@@ -51,9 +51,8 @@ describe("GET /api/credits/history", () => {
 
     const second = await history(app, me.headers, `?limit=2&cursor=${first.body.nextCursor}`);
     expect(second.body.items).toHaveLength(1);
-    expect(second.body.items[0]).toMatchObject({ title: "Начисление от студии", amount: 100, note: null });
+    expect(second.body.items[0]).toMatchObject({ title: "Начисление от студии", amount: 100, note: "внутренний комментарий" });
     expect(second.body.nextCursor).toBeNull();
-    expect(JSON.stringify([first.body, second.body])).not.toContain("внутренний комментарий");
     // Чужая операция (777) не попала в мою историю: сверяем суммы, а не всю строку — в случайных id бывает «777».
     expect([...first.body.items, ...second.body.items].map((i: { amount: number }) => i.amount)).not.toContain(777);
 
@@ -86,17 +85,27 @@ describe("GET /api/credits/history", () => {
     const admin = (await loginAs(db, { role: "admin" })).user;
     const me = await loginAs(db, { balance: 0 });
     await credits.grant(deps, { userId: me.user.id, amount: 50, actorId: admin.id, reason: "комментарий", clientId: newId(), expiresAt: new Date(clock.ms() + 86_400_000) });
+    await credits.grant(deps, { userId: me.user.id, amount: 25, actorId: admin.id, reason: null, clientId: newId(), expiresAt: new Date(clock.ms() + 86_400_000) });
     await credits.grant(deps, { userId: me.user.id, amount: 10, actorId: admin.id, reason: null, clientId: newId() });
+    await credits.debit(deps, { userId: me.user.id, amount: 5, actorId: admin.id, reason: "возврат дубля", clientId: newId() });
+    await credits.debit(deps, { userId: me.user.id, amount: 2, actorId: admin.id, reason: null, clientId: newId() });
     expect((await history(app, me.headers)).body.items.map((i: { title: string; note: string | null }) => [i.title, i.note])).toEqual([
+      ["Списание администратором", null],
+      ["Списание администратором", "возврат дубля"],
       ["Начисление от студии", null],
       ["Начисление от студии", "Кредиты со сроком"],
+      ["Начисление от студии", "комментарий · Кредиты со сроком"],
     ]);
 
     clock.advance(2 * 86_400_000);
     await credits.walletOf(deps, me.user.id);
     expect((await history(app, me.headers)).body.items.map((i: { title: string; amount: number }) => [i.title, i.amount])).toEqual([
-      ["Сгорели кредиты со сроком", -50],
+      ["Сгорели кредиты со сроком", -25],
+      ["Сгорели кредиты со сроком", -43],
+      ["Списание администратором", -2],
+      ["Списание администратором", -5],
       ["Начисление от студии", 10],
+      ["Начисление от студии", 25],
       ["Начисление от студии", 50],
     ]);
   });

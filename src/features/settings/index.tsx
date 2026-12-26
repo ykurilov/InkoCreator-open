@@ -1,5 +1,6 @@
 import { DesktopIcon, MoonIcon, SunIcon } from "@phosphor-icons/react";
 import { SegmentedControl } from "@ykurilov/ds-react";
+import { hasMcpAccess } from "@shared/api/common";
 import { Link, Redirect } from "wouter";
 import { useSessionUser } from "@/app/session";
 import { useTheme, type ThemeChoice } from "@/app/theme";
@@ -32,13 +33,13 @@ function AppearanceSection() {
 }
 
 export function SettingsPage({ section }: { section: SettingsSection }) {
-  const admin = useSessionUser().role === "admin";
-  if (section === "mcp" && !admin) return <Redirect to="/settings" replace />;
+  const mcpAccess = hasMcpAccess(useSessionUser());
+  if (section === "mcp" && !mcpAccess) return <Redirect to="/settings" replace />;
   const sections = [
     { id: "appearance", href: "/settings", label: "Оформление" },
     { id: "models", href: "/settings/models", label: "Мои модели" },
     { id: "credits", href: "/settings/credits", label: "Кредиты" },
-    ...(admin ? [{ id: "mcp", href: "/settings/mcp", label: "ИИ-агент" }] : []),
+    ...(mcpAccess ? [{ id: "mcp", href: "/settings/mcp", label: "ИИ-агент" }] : []),
     { id: "account", href: "/settings/account", label: "Аккаунт" },
   ];
   const body = section === "models" ? <ModelsSection /> : section === "credits" ? <CreditsSection /> : section === "mcp" ? <McpSection /> : section === "account" ? <AccountSection /> : <AppearanceSection />;

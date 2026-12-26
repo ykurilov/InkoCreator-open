@@ -279,6 +279,15 @@ describe("версия отметок: та, которую видел адми�
     expect(legacy.image.starter).toEqual(["z"]);
   });
 
+  it("fresher сохраняет catalog при слиянии отметок", () => {
+    const { client, saves } = setup(["a"]);
+    const fakeCatalog = { priceVersion: "v1", markup: 1, models: [], priceTable: { version: "v1", models: {} }, video: { priceVersion: "v1", models: [] } };
+    client.setQueryData(adminKeys.models, { image: marks(["a"], [], 5), video: marks(["v1"], [], 5), catalog: fakeCatalog });
+    const merged = saves.fresher({ image: marks(["old"], [], 4), video: marks(["v1"], [], 5) });
+    expect(merged.image.starter).toEqual(["a"]);
+    expect(merged.catalog).toEqual(fakeCatalog);
+  });
+
   it("правка после показанного отказа 409, до конца перечитывания, не пропадает молча: у неё своё сообщение", async () => {
     const { calls, saves } = setup(["x"]);
     const failed = vi.fn();

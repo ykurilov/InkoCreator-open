@@ -1,7 +1,8 @@
-import { displayCredits, type CreditDisplay } from "@shared/credit-display";
+import { displayCredits, type CreditDisplay, type Currency } from "@shared/credit-display";
 import type { ChipTone } from "@ykurilov/ds-react";
-import type { AdminUser, CreditOperationDto, UserAccess } from "@shared/api/admin";
+import type { AdminUser, CreditOperationDto, UpdateUserBody, UserAccess } from "@shared/api/admin";
 import { PASSWORD_MIN_LENGTH } from "@shared/password-rules";
+import { creditRateText, parseCreditScale } from "./markup";
 
 const numFmt = new Intl.NumberFormat("ru-RU");
 const dateFmt = new Intl.DateTimeFormat("ru-RU", { dateStyle: "short", timeStyle: "short" });
@@ -41,16 +42,20 @@ export function dateInputValue(iso: string | null): string {
   return formatLocalDateInput(new Date(iso));
 }
 
-export type AccessEnd = { date: string; time: string };
+export type AccessEnd = { date: string; time: string; exactIso?: string };
 
 export function accessEndFields(iso: string | null): AccessEnd {
   if (!iso) return { date: "", time: "23:59" };
   const d = new Date(iso);
-  return { date: dateInputValue(iso), time: d.toTimeString().slice(0, 5) };
+  return { date: dateInputValue(iso), time: d.toTimeString().slice(0, 5), exactIso: d.toISOString() };
 }
 
-export function accessEndIso({ date, time }: AccessEnd): string | null {
+export function accessEndIso({ date, time, exactIso }: AccessEnd): string | null {
   if (!date || !time) return null;
+  if (exactIso) {
+    const d = new Date(exactIso);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
   const d = new Date(`${date}T${time}:00`);
   // Не переносим молча несуществующее местное время при переходе на летнее время.
   if (formatLocalDateInput(d) !== date || d.toTimeString().slice(0, 5) !== time) return null;
@@ -131,4 +136,36 @@ const DAY_MS = 24 * 3_600_000;
 export function noveltyLabel(untilIso: string, now: Date): string {
   const left = Math.ceil((new Date(untilIso).getTime() - now.getTime()) / DAY_MS);
   return left > 0 ? `Новое · ещё ${left} дн.` : "Срок вышел";
+}
+
+export type ProfileDraft = {
+  name?: string;
+  keySetId?: string;
+  currency?: Currency | "";
+  scaleInput?: string;
+  mcpEnabled?: boolean;
+};
+
+type ProfileUser = Pick<AdminUser, "role" | "name" | "keySetId" | "creditCurrency" | "creditScale" | "mcpEnabled">;
+
+export function resolveProfileDraft(user: ProfileUser, draft: ProfileDraft) {
+  const name = draft.name !== undefined ? draft.name : (user.name ?? "");
+  const keySetId = draft.keySetId !== undefined ? draft.keySetId : (user.keySetId ?? "");
+  const currencyDirty = draft.currency !== undefined || draft.scaleInput !== undefined;
+  const currency: Currency | "" = draft.currency !== undefined ? draft.currency : (user.creditCurrency ?? "");
+  const scaleInput = draft.scaleInput !== undefined ? draft.scaleInput : creditRateText(user.creditScale ?? null);
+  const savedScale = currency === user.creditCurrency ? (user.creditScale ?? null) : null;
+  const scale = parseCreditScale(scaleInput, savedScale);
+  const rateValid = !currencyDirty || !currency || (scale.ok && scale.value !== null);
+  const mcpEnabled = user.role === "admin" ? true : (draft.mcpEnabled !== undefined ? draft.mcpEnabled : user.mcpEnabled);
+  const changes: UpdateUserBody = {
+    ...(draft.name !== undefined && name.trim() !== (user.name ?? "") && { name: name.trim() || null }),
+    ...(draft.keySetId !== undefined && (keySetId || null) !== user.keySetId && { keySetId: keySetId || null }),
+    ...(currencyDirty && !currency && user.creditCurrency && { creditCurrency: null, creditScale: null }),
+    ...(currencyDirty && currency && scale.ok && (currency !== user.creditCurrency || scale.value !== user.creditScale)
+      ? { creditCurrency: currency, creditScale: scale.value }
+      : {}),
+    ...(user.role !== "admin" && draft.mcpEnabled !== undefined && draft.mcpEnabled !== user.mcpEnabled && { mcpEnabled: draft.mcpEnabled }),
+  };
+  return { name, keySetId, currency, scaleInput, savedScale, scale, rateValid, mcpEnabled, changes, changed: Object.keys(changes).length > 0 };
 }

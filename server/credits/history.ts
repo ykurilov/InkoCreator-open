@@ -156,8 +156,11 @@ export function describeOperation(row: Pick<HistoryRow, "kind" | "generationKind
     case "charge": return { title: row.generationKind === "video" ? "Генерация видео" : "Генерация картинки", note: null };
     case "refund": return row.reason === ACTUAL_COST_REFUND ? { title: ACTUAL_COST_TITLE, note: null } : { title: "Возврат за неудачную генерацию", note: row.reason };
     case "expire": return { title: "Сгорели кредиты со сроком", note: null };
-    case "debit": return { title: "Списание администратором", note: null };
-    case "grant": return { title: "Начисление от студии", note: row.creditLotId ? "Кредиты со сроком" : null };
+    case "debit": return { title: "Списание администратором", note: row.reason || null };
+    case "grant": return {
+      title: "Начисление от студии",
+      note: [row.reason, row.creditLotId ? "Кредиты со сроком" : null].filter(Boolean).join(" · ") || null,
+    };
   }
 }
 

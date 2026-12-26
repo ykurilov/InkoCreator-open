@@ -241,12 +241,12 @@ describe("POST /api/admin/users/:id/debits", () => {
     expect((await send("POST", `/api/admin/users/${target.id}/debits`, { amount: 0, clientId: newId() })).status).toBe(422);
   });
 
-  it("человек видит списание в своей истории по-русски", async () => {
+  it("человек видит списание в своей истории по-русски вместе с комментарием", async () => {
     const { db, app, send } = await asAdmin();
     const target = await loginAs(db, { balance: 100 });
     await send("POST", `/api/admin/users/${target.user.id}/debits`, { amount: 30, reason: "для своих", clientId: newId() });
     const history = await (await app.request("/api/credits/history", { headers: target.headers })).json();
-    expect(history.items[0]).toMatchObject({ title: "Списание администратором", amount: -30, note: null });
+    expect(history.items[0]).toMatchObject({ title: "Списание администратором", amount: -30, note: "для своих" });
   });
 });
 
@@ -305,5 +305,30 @@ describe("событие «каталог изменился»", () => {
     await send("PUT", "/api/admin/pricing/elevenlabs", {});
 
     expect(events.map((list) => catalogEvents(list).length)).toEqual([1, 1]);
+  });
+
+  it("смена accessUntil публикует signed-out только когда срок стал строже или уже истёк", async () => {
+    const { db, deps, send } = await asAdmin();
+    const target = (await loginAs(db, { accessUntil: new Date(Date.now() + 2 * 86_400_000) })).user;
+    const events = listen(deps, target.id);
+    const signedOuts = () => events.filter((e) => e.type === "signed-out");
+
+    // Продление в будущее и снятие срока не обрывают живой SSE-поток.
+    expect((await send("PATCH", `/api/admin/users/${target.id}`, { accessUntil: future(7) })).status).toBe(200);
+    expect((await send("PATCH", `/api/admin/users/${target.id}`, { accessUntil: null })).status).toBe(200);
+    expect(signedOuts()).toHaveLength(0);
+
+    // Ограничение бессрочного доступа → публикует signed-out.
+    expect((await send("PATCH", `/api/admin/users/${target.id}`, { accessUntil: future(7) })).status).toBe(200);
+    expect(signedOuts()).toHaveLength(1);
+
+    // Сокращение срока (7 дн. → 1 дн.) → публикует signed-out.
+    expect((await send("PATCH", `/api/admin/users/${target.id}`, { accessUntil: future(1) })).status).toBe(200);
+    expect(signedOuts()).toHaveLength(2);
+
+    // Срок в прошлом → публикует signed-out.
+    const past = new Date(Date.now() - 60_000).toISOString();
+    expect((await send("PATCH", `/api/admin/users/${target.id}`, { accessUntil: past })).status).toBe(200);
+    expect(signedOuts()).toHaveLength(3);
   });
 });

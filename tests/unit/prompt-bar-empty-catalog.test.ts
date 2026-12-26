@@ -13,7 +13,7 @@ import type { StudioCatalog } from "@/features/prompt-bar/store";
 
 vi.mock("@/lib/auth-client", () => ({ loadUser: vi.fn(async () => null) }));
 
-function stubStorage(saved = new Map<string, string>()) {
+function stubStorage(saved = new Map<string, string>(), compact = false) {
   vi.stubGlobal("localStorage", {
     getItem: (key: string) => saved.get(key) ?? null,
     setItem: (key: string, value: string) => void saved.set(key, value),
@@ -21,7 +21,7 @@ function stubStorage(saved = new Map<string, string>()) {
   });
   vi.stubGlobal("window", {
     matchMedia: () => ({
-      matches: false,
+      matches: compact,
       addEventListener: () => {},
       removeEventListener: () => {},
     }),
@@ -52,6 +52,7 @@ function makeBootstrap(overrides: Partial<Bootstrap> = {}): Bootstrap {
       email: "user@example.com",
       name: "Тест",
       role: "user",
+      mcpEnabled: false,
     },
     balance: 100,
     expiring: { amount: 0, expiresAt: null },
@@ -68,9 +69,9 @@ function makeBootstrap(overrides: Partial<Bootstrap> = {}): Bootstrap {
   };
 }
 
-async function renderPromptBar(bootstrap: Bootstrap, mode?: "image" | "video"): Promise<string> {
+async function renderPromptBar(bootstrap: Bootstrap, mode?: "image" | "video", compact = false): Promise<string> {
   vi.resetModules();
-  stubStorage();
+  stubStorage(new Map(), compact);
   const { primeCache } = await import("@/lib/bootstrap");
   const { promptBar } = await import("@/features/prompt-bar/store");
   const { PromptBar } = await import("@/features/prompt-bar/PromptBar");
@@ -157,6 +158,7 @@ describe("PromptBar и store при пустом или частичном ка�
           email: "admin@example.com",
           name: "Админ",
           role: "admin",
+          mcpEnabled: true,
         },
         generationBlocked: { code: "no_key_set", message },
       }),
@@ -202,5 +204,22 @@ describe("PromptBar и store при пустом или частичном ка�
 
     const htmlNone = await renderPromptBar(makeBootstrap({ catalog: { ...full, video: { ...full.video, models: [withNoRefs] } } }), "video");
     expect(htmlNone).not.toContain('data-testid="reference-add"');
+  });
+
+  it("при валюте клиента сообщение о нехватке баланса пишет «Недостаточно средств», а без валюты — «Не хватает кредитов»", async () => {
+    const creditsCatalog = fullCatalog();
+    const rubCatalog: Bootstrap["catalog"] = { ...creditsCatalog, creditCurrency: "RUB", creditScale: 1 / 500 };
+
+    const creditsDesktop = await renderPromptBar(makeBootstrap({ balance: 0, catalog: creditsCatalog }), "image", false);
+    expect(creditsDesktop).toContain("Не хватает кредитов");
+    expect(creditsDesktop).not.toContain("Недостаточно средств");
+
+    const rubDesktopZero = await renderPromptBar(makeBootstrap({ balance: 0, catalog: rubCatalog }), "image", false);
+    expect(rubDesktopZero).toContain("Недостаточно средств");
+    expect(rubDesktopZero).not.toContain("Не хватает кредитов");
+
+    const rubMobileLow = await renderPromptBar(makeBootstrap({ balance: 1, catalog: rubCatalog }), "image", true);
+    expect(rubMobileLow).toMatch(/Недостаточно средств: на счёте 0,002[\s\u00A0\u202F]₽/);
+    expect(rubMobileLow).not.toContain("Не хватает кредитов");
   });
 });

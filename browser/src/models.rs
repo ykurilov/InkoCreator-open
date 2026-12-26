@@ -210,6 +210,21 @@ impl ProxyFailureReason {
     }
 }
 
+/// Returns `true` only for fatal proxy failures that must quarantine profile launch:
+/// authentication, payment, forbidden, or IP leak (`ProxyBypassed`).
+/// Transient network errors (`Timeout`, `DnsFailed`, `ConnectionFailed`, etc.) are not fatal.
+pub fn is_fatal_proxy_failure(reason: Option<ProxyFailureReason>) -> bool {
+    matches!(
+        reason,
+        Some(
+            ProxyFailureReason::AuthenticationFailed
+                | ProxyFailureReason::PaymentRequired
+                | ProxyFailureReason::ForbiddenByProxy
+                | ProxyFailureReason::ProxyBypassed
+        )
+    )
+}
+
 /// Outcome of a single probe attempt during a proxy check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyCheckAttempt {
@@ -250,6 +265,8 @@ pub struct ProxyCheckResult {
     pub geo: Option<GeoIpInfo>,
     pub attempts: Vec<ProxyCheckAttempt>,
     pub checked_at: i64,
+    #[serde(default)]
+    pub udp_supported: Option<bool>,
 }
 
 // ============================================================================
@@ -741,6 +758,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn is_fatal_proxy_failure_classifies_fatal_vs_transient_errors() {
+        for fatal in [
+            ProxyFailureReason::AuthenticationFailed,
+            ProxyFailureReason::PaymentRequired,
+            ProxyFailureReason::ForbiddenByProxy,
+            ProxyFailureReason::ProxyBypassed,
+        ] {
+            assert!(is_fatal_proxy_failure(Some(fatal)), "{fatal:?} must be fatal");
+        }
+        assert!(!is_fatal_proxy_failure(None));
+        for transient in [
+            ProxyFailureReason::Timeout,
+            ProxyFailureReason::DnsFailed,
+            ProxyFailureReason::ConnectionRefused,
+            ProxyFailureReason::NetworkUnreachable,
+            ProxyFailureReason::TlsError,
+            ProxyFailureReason::Intermittent,
+            ProxyFailureReason::CheckUnavailable,
+            ProxyFailureReason::ConnectionFailed,
+        ] {
+            assert!(
+                !is_fatal_proxy_failure(Some(transient)),
+                "{transient:?} must NOT be fatal"
+            );
+        }
+    }
+
+    #[test]
     fn redacted_string_masks_debug_and_display_but_preserves_expose_and_serde() {
         let secret = RedactedString::new("s3cr3t-p@ssw0rd!");
         assert!(!secret.is_empty());
@@ -903,6 +948,7 @@ mod tests {
                     error_detail: None,
                 }],
                 checked_at: 1_760_000_000,
+                udp_supported: None,
             }),
             fingerprint: FingerprintConfig {
                 seed: 123_456_789,
